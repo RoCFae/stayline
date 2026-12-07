@@ -6,4 +6,5 @@ __pycache__
 dist
 htmlcov
 .env
-.local/
+.claude/
+local/

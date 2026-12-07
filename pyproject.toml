@@ -50,6 +50,9 @@ select = [
     "PT",    # flake8-pytest-style
     "D",     # pydocstyle: docstrings on public API
 ]
+# Google style documents constructor arguments in the class docstring (D107);
+# magic methods such as __eq__ and __aenter__ need no docstring of their own (D105).
+ignore = ["D105", "D107"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
@@ -63,12 +66,12 @@ strict = true
 files = ["src"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "src"]
 # Repo root on sys.path so tests can import the top-level `sim` package.
 pythonpath = ["."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-addopts = ["-ra", "--strict-markers", "--strict-config"]
+addopts = ["-ra", "--strict-markers", "--strict-config", "--doctest-modules"]
 xfail_strict = true
 filterwarnings = ["error"]
 

@@ -4,6 +4,14 @@ Public API is exported from the subpackages: ``stayline.core``, ``stayline.timeo
 ``stayline.retry``, ``stayline.breaker``, ``stayline.bulkhead``, ``stayline.fallback``,
 ``stayline.idempotency``, ``stayline.supervision``, ``stayline.telemetry`` and
 ``stayline.adapters``.
+
+Diagnostics about stayline's own failures (such as a telemetry listener that raises) go to the
+``stayline`` stdlib logger. Like any library, it only attaches a ``NullHandler``; configure
+logging in your application to see them.
 """
+
+import logging
+
+logging.getLogger(__name__).addHandler(logging.NullHandler())
 
 __all__: list[str] = []
