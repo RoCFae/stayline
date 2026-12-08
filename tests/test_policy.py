@@ -5,7 +5,11 @@ from typing import Any
 import pytest
 
 from stayline import Policy
+from stayline.breaker import CircuitBreaker
+from stayline.bulkhead import Bulkhead
 from stayline.core import (
+    BreakerOpen,
+    BulkheadFull,
     ClockMismatch,
     DeadlineExceeded,
     FakeClock,
@@ -55,6 +59,13 @@ def test_layers_are_in_the_fixed_order() -> None:
     timeout, retry = Timeout(5), Retry()
     policy = Policy(timeout=timeout, retry=retry)
     assert policy.layers == (retry, timeout)
+
+
+def test_all_four_layers_are_in_the_fixed_order() -> None:
+    timeout, retry, breaker, bulkhead = Timeout(5), Retry(), CircuitBreaker(), Bulkhead(10)
+    policy = Policy(timeout=timeout, retry=retry, breaker=breaker, bulkhead=bulkhead)
+    assert policy.layers == (retry, breaker, bulkhead, timeout)
+    assert (policy.breaker, policy.bulkhead) == (breaker, bulkhead)
 
 
 def test_defaults() -> None:
@@ -302,3 +313,109 @@ async def test_a_timeout_outside_retry_limits_all_attempts_together() -> None:
         task.result()
     assert starts == [0.0, 2.0, 4.0]  # cut during the backoff before the attempt at t=6
     assert clock.monotonic() == 5.0
+
+
+# --- breaker and bulkhead inside a policy -------------------------------------------
+
+
+async def test_every_attempt_is_counted_by_the_breaker() -> None:
+    # Retry is outside the breaker, so one call with three failing attempts adds three
+    # failures to the window and trips a breaker with min_calls=3.
+    clock = FakeClock()
+    breaker = CircuitBreaker(min_calls=3, failure_rate=0.5, open_for=10)
+    policy = Policy(
+        retry=Retry(attempts=3, backoff=Constant(1.0), budget=None), breaker=breaker, clock=clock
+    )
+
+    async def down() -> None:
+        raise ConnectionError("down")
+
+    task = await drive(clock, policy.run(down))
+    with pytest.raises(ConnectionError):
+        task.result()
+    assert breaker.state(now=clock.monotonic()) == "open"
+    assert not policy.is_available()
+
+
+async def test_retry_stops_at_an_open_breaker() -> None:
+    clock = FakeClock()
+    breaker = CircuitBreaker(min_calls=2, failure_rate=0.5, open_for=60)
+    calls = 0
+
+    async def down() -> None:
+        nonlocal calls
+        calls += 1
+        raise ConnectionError("down")
+
+    policy = Policy(
+        retry=Retry(attempts=5, backoff=Constant(1.0), budget=None, retry_on=lambda e: True),
+        breaker=breaker,
+        clock=clock,
+    )
+    task = await drive(clock, policy.run(down))
+    with pytest.raises(BreakerOpen):
+        task.result()
+    assert calls == 2  # the third attempt hit the open breaker and was not retried
+
+
+async def test_is_available_follows_the_breaker_on_the_policy_clock() -> None:
+    clock = FakeClock()
+    breaker = CircuitBreaker(min_calls=1, open_for=10)
+    policy = Policy(breaker=breaker, clock=clock)
+    assert policy.is_available()
+
+    async def down() -> None:
+        raise ConnectionError("down")
+
+    with pytest.raises(ConnectionError):
+        await policy.run(down)
+    assert not policy.is_available()
+    await clock.advance(10)
+    assert policy.is_available()
+
+
+async def test_a_full_bulkhead_is_not_retried_and_not_counted_by_the_breaker() -> None:
+    clock = FakeClock()
+    breaker = CircuitBreaker(min_calls=1, failure_rate=0.5)
+    bulkhead = Bulkhead(1)
+    policy = Policy(
+        retry=Retry(attempts=5, budget=None, retry_on=lambda e: True),
+        breaker=breaker,
+        bulkhead=bulkhead,
+        clock=clock,
+    )
+    release = asyncio.Event()
+    holder = asyncio.create_task(policy.run(release.wait))
+    await asyncio.sleep(0)
+
+    with pytest.raises(BulkheadFull):
+        await policy.run(release.wait)
+    assert breaker.state(now=clock.monotonic()) == "closed"
+
+    release.set()
+    await holder
+
+
+async def test_the_bulkhead_slot_is_free_during_backoff() -> None:
+    clock = FakeClock()
+    bulkhead = Bulkhead(1)
+    policy = Policy(
+        retry=Retry(attempts=2, backoff=Constant(5.0), budget=None),
+        bulkhead=bulkhead,
+        clock=clock,
+    )
+    attempts = 0
+
+    async def flaky() -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise ConnectionError("blip")
+        return "ok"
+
+    task = asyncio.create_task(policy.run(flaky))
+    await asyncio.sleep(0)
+    await clock.advance(1)  # in the middle of the 5 s backoff
+    assert (attempts, bulkhead.active) == (1, 0)
+    await clock.advance(4)
+    assert await task == "ok"

@@ -5,18 +5,27 @@ carries the name of the policy that emitted it, the attempt number and the clock
 """
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, TypeAlias
 
 __all__ = [
     "AttemptFailed",
     "AttemptStarted",
     "AttemptSucceeded",
+    "BreakerState",
+    "BreakerStateChanged",
     "Event",
     "RetriesExhausted",
     "RetryDenied",
     "RetryScheduled",
+    "TargetFailed",
+    "TargetSkipped",
+    "TargetSucceeded",
     "TimeoutFired",
 ]
+
+
+BreakerState: TypeAlias = Literal["closed", "open", "half_open"]
+"""The state of a circuit breaker."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -114,3 +123,60 @@ class TimeoutFired(Event):
 
     limit: float
     cause: Literal["timeout", "deadline"]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class BreakerStateChanged(Event):
+    """A circuit breaker moved from one state to another.
+
+    Reported by the call that caused the change, so ``policy_name`` and ``attempt`` are that
+    call's. A breaker shared by several policies reports through whichever one triggered it.
+
+    Attributes:
+        old: The state before the change.
+        new: The state after the change.
+    """
+
+    old: BreakerState
+    new: BreakerState
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TargetSkipped(Event):
+    """A fallback chain skipped a target because its circuit breaker was open.
+
+    ``policy_name`` is the chain's name and ``attempt`` is 0.
+
+    Attributes:
+        target: The skipped target's name.
+    """
+
+    target: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TargetFailed(Event):
+    """A fallback chain's target failed with an error that moves the chain on.
+
+    ``policy_name`` is the chain's name and ``attempt`` is 0.
+
+    Attributes:
+        target: The failed target's name.
+        error: The error it raised.
+    """
+
+    target: str
+    error: BaseException
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TargetSucceeded(Event):
+    """A fallback chain's target returned the result the chain returns.
+
+    ``policy_name`` is the chain's name and ``attempt`` is 0.
+
+    Attributes:
+        target: The target that answered.
+    """
+
+    target: str

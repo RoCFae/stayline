@@ -62,6 +62,9 @@ With pytest and pytest-asyncio, the same function runs as an async test without 
 
 - **Use one clock everywhere in a test.** Pass the same `FakeClock` to the policy and to
   `deadline()`; mixing clocks raises `ClockMismatch`.
+- **Read breakers on the same clock.** `breaker.state()` and `breaker.is_available()` read the
+  breaker's own clock. If the breaker got its clock from a policy, pass `now=clock.monotonic()`
+  or ask the policy (`policy.is_available()`).
 - **Seed the randomness.** Jittered backoff takes an `rng`. Use
   `Exponential(rng=random.Random(42))`, or `Constant(...)`, to get the same delays on every run.
 - **Drive periodic code with `advance`.** `run_until_idle` is for code that eventually stops

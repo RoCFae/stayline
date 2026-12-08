@@ -6,12 +6,18 @@
 outermost first:
 
 ```text
-retry → timeout → your function
+retry → circuit breaker → bulkhead → timeout → your function
 ```
 
-Retry is outermost so every attempt gets its own timeout. (Circuit breakers and bulkheads will
-slot in between in a later release.) Every attempt is also limited to the time left on the
-current [deadline](timeouts-and-deadlines.md), even without a `Timeout`.
+- Retry is outermost, so every attempt passes through the breaker and is counted there.
+- An open [breaker](breaker.md) fails fast with `BreakerOpen`, which is never retried.
+- The [bulkhead](bulkhead.md) sits inside retry, so a slot is held only while an attempt runs,
+  not during backoff sleeps.
+- The timeout is innermost, so it limits the call itself.
+
+Every attempt is also limited to the time left on the current
+[deadline](timeouts-and-deadlines.md), even without a `Timeout`. Leave out any layer you do not
+need.
 
 ```python
 import asyncio
@@ -88,6 +94,9 @@ from stayline.timeout import Timeout
 total_limit = Pipeline([Timeout(10), Retry(attempts=5)], name="vendor")
 ```
 
+`policy.is_available()` tells you whether a call made now would get past the policy's circuit
+breaker (always `True` without one). A fallback chain uses it to skip targets.
+
 Prefer a [deadline](timeouts-and-deadlines.md) for an overall budget: it also reaches nested
 calls and tells you which limit fired.
 
@@ -106,6 +115,12 @@ passed to the `listener`. There is no global event bus. Every event has `policy_
 | `RetryScheduled` | retry will try again | `delay`, `error` |
 | `RetryDenied` | retry wanted to try again but was not allowed | `reason` (`"budget"` or `"deadline"`), `error` |
 | `RetriesExhausted` | all attempts were used | `error` (`None` if the last result was rejected) |
+| `BreakerStateChanged` | a circuit breaker changed state | `old`, `new` (`"closed"`, `"open"` or `"half_open"`) |
+
+A rejection by an open breaker or a full bulkhead shows up as `AttemptFailed` with
+`error=BreakerOpen` or `error=BulkheadFull`. A [fallback chain](fallback.md) reports its own
+events (`TargetSkipped`, `TargetFailed`, `TargetSucceeded`) with the chain's name as
+`policy_name`, the target's name as `target` and `attempt=0`.
 
 A listener must not be able to break the call it observes. If it raises an `Exception`, the
 error is logged on the `stayline` logger (with its traceback) and the call continues. The

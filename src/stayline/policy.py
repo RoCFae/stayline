@@ -1,5 +1,7 @@
 """``Policy``: the recommended way to protect a call to an unreliable dependency."""
 
+from stayline.breaker.breaker import CircuitBreaker
+from stayline.bulkhead.bulkhead import Bulkhead
 from stayline.core.clock import Clock
 from stayline.core.pipeline import Layer, Pipeline
 from stayline.retry.retry import Retry
@@ -12,16 +14,25 @@ __all__ = ["Policy"]
 class Policy(Pipeline):
     """Resilience policies composed in a fixed, recommended order.
 
-    The order, outermost first, is retry, then timeout, then the call. Retry is outermost so
-    every attempt gets its own timeout; the timeout is innermost so it limits the call itself.
-    (Later releases slot a circuit breaker and a bulkhead between them.) Use
-    :class:`stayline.core.Pipeline` directly for a different order.
+    The order, outermost first, is::
+
+        retry → circuit breaker → bulkhead → timeout → your function
+
+    - Retry is outermost, so every attempt passes through the breaker and is counted there; a
+      breaker outside retry would only see the final outcome and trip late.
+    - An open breaker fails fast with ``BreakerOpen``, which is never retried.
+    - The bulkhead sits inside retry, so a slot is held only while an attempt runs, not during
+      backoff sleeps.
+    - The timeout is innermost, so it limits the call itself.
 
     Every attempt is also limited to the time left on the current deadline, even without a
-    ``timeout``, and retry never sleeps a backoff that would use up the deadline.
+    ``timeout``, and retry never sleeps a backoff that would use up the deadline. Use
+    :class:`stayline.core.Pipeline` directly for a different order.
 
     Example:
         >>> import asyncio
+        >>> from stayline.breaker import CircuitBreaker
+        >>> from stayline.bulkhead import Bulkhead
         >>> from stayline.core import FakeClock, deadline
         >>> from stayline.retry import Constant, Retry
         >>> from stayline.timeout import Timeout
@@ -37,6 +48,8 @@ class Policy(Pipeline):
         ...     policy = Policy(
         ...         timeout=Timeout(seconds=8),
         ...         retry=Retry(attempts=3, backoff=Constant(0.5)),
+        ...         breaker=CircuitBreaker(failure_rate=0.5, window=30, min_calls=20),
+        ...         bulkhead=Bulkhead(max_concurrent=50),
         ...         name="vendor",
         ...         clock=clock,
         ...     )
@@ -50,6 +63,10 @@ class Policy(Pipeline):
     Args:
         timeout: Per-attempt time limit, or ``None``.
         retry: Retry policy, or ``None`` for a single attempt.
+        breaker: Circuit breaker, or ``None``. Share one instance between policies that call
+            the same dependency.
+        bulkhead: Concurrency limit, or ``None``. Share one instance to cap the combined
+            concurrency of several policies.
         name: Reported as ``policy_name`` in every telemetry event.
         listener: Receives every telemetry event. Errors it raises are logged and ignored.
         clock: The clock for every part of the policy. Defaults to the clock the parts were
@@ -64,23 +81,26 @@ class Policy(Pipeline):
         *,
         timeout: Timeout | None = None,
         retry: Retry | None = None,
+        breaker: CircuitBreaker | None = None,
+        bulkhead: Bulkhead | None = None,
         name: str = "policy",
         listener: Listener | None = None,
         clock: Clock | None = None,
     ) -> None:
-        layers: list[Layer] = []
-        if retry is not None:
-            layers.append(retry)
-        if timeout is not None:
-            layers.append(timeout)
+        ordered: list[Layer | None] = [retry, breaker, bulkhead, timeout]
+        layers = [layer for layer in ordered if layer is not None]
         super().__init__(layers, name=name, listener=listener, clock=clock)
         self.timeout = timeout
         self.retry = retry
+        self.breaker = breaker
+        self.bulkhead = bulkhead
 
     def is_available(self) -> bool:
-        """Return whether the policy would currently attempt a call.
+        """Return whether a call made now would get past the circuit breaker.
 
-        Always ``True`` for now: only a circuit breaker can make a policy unavailable, and
-        breakers are not part of this policy yet.
+        ``True`` when the policy has no breaker. A fallback chain uses this to skip targets
+        whose breaker is open.
         """
-        return True
+        if self.breaker is None:
+            return True
+        return self.breaker.is_available(self.clock.monotonic())

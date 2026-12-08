@@ -3,11 +3,12 @@
 Async-first resilience for Python code that calls unreliable dependencies.
 
 stayline wraps calls to services that are slow, flaky or briefly down in composable policies:
-per-attempt timeouts, an overall deadline, and retries with backoff, jitter and a retry budget.
-Everything time-dependent runs on an injectable clock, so the behavior is deterministic in tests.
+per-attempt timeouts, an overall deadline, retries with backoff, jitter and a retry budget,
+circuit breakers, bulkheads and fallback chains. Everything time-dependent runs on an injectable
+clock, so the behavior is deterministic in tests.
 
-> **Status: pre-alpha.** Timeouts, deadlines, retry and the policy pipeline are available.
-> Circuit breakers, bulkheads, fallback chains, idempotency helpers, session supervision and a
+> **Status: pre-alpha.** Timeouts, deadlines, retry, circuit breakers, bulkheads, fallback
+> chains and the policy pipeline are available. Idempotency helpers, session supervision and a
 > fault-injecting simulator are planned. The API may change before the first release.
 
 ## Highlights
@@ -19,10 +20,14 @@ Everything time-dependent runs on an injectable clock, so the behavior is determ
   Cancellation from outside is never mistaken for a timeout.
 - **Retries that do not make outages worse.** Exponential backoff with jitter, a token-bucket
   retry budget that caps retry traffic, and no backoff that would overrun the deadline.
+- **Failing dependencies are contained.** A circuit breaker stops calling a dependency that keeps
+  failing and probes it carefully before trusting it again. A bulkhead caps concurrent calls so
+  one slow dependency cannot use up everything. A fallback chain moves to the next provider and
+  skips the ones whose breaker is open.
 - **Deterministic tests.** `FakeClock` turns a minute of timeouts and backoff into milliseconds
   of test time, with no real sleeping.
-- **Telemetry as data.** Every attempt, retry decision and fired timeout is reported as a typed
-  event to a listener you provide.
+- **Telemetry as data.** Every attempt, retry decision, fired timeout, breaker state change and
+  fallback step is reported as a typed event to a listener you provide.
 
 ## Quick start
 
@@ -32,6 +37,8 @@ stayline is not on PyPI yet. To try it, clone the repository and run `uv sync`.
 import asyncio
 
 from stayline import Policy
+from stayline.breaker import CircuitBreaker
+from stayline.bulkhead import Bulkhead
 from stayline.core import deadline
 from stayline.retry import Exponential, Retry
 from stayline.timeout import Timeout
@@ -45,6 +52,8 @@ async def call_vendor(payload: str) -> str:
 policy = Policy(
     timeout=Timeout(seconds=8),  # per attempt
     retry=Retry(attempts=3, backoff=Exponential(base=0.2)),
+    breaker=CircuitBreaker(failure_rate=0.5, window=30, min_calls=20, open_for=10),
+    bulkhead=Bulkhead(max_concurrent=50),
     name="vendor",
 )
 
@@ -59,12 +68,16 @@ asyncio.run(main())
 
 Each attempt is limited to 8 seconds and to whatever is left of the 20-second deadline.
 Timeouts and connection errors are retried up to three calls in total, with jittered
-exponential backoff, while the retry budget allows it.
+exponential backoff, while the retry budget allows it. If half of the recent calls fail, the
+breaker opens and calls fail fast for 10 seconds; at most 50 calls run at once.
 
 ## Documentation
 
 - [Timeouts and deadlines](docs/timeouts-and-deadlines.md)
 - [Retry, backoff and the retry budget](docs/retry.md)
+- [Circuit breaker](docs/breaker.md)
+- [Bulkhead](docs/bulkhead.md)
+- [Fallback chain](docs/fallback.md)
 - [Policies, pipelines and telemetry](docs/policy.md)
 - [Testing with the fake clock](docs/testing.md)
 

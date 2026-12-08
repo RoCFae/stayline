@@ -97,6 +97,11 @@ The rules:
   raises `DeadlineExceeded` without calling the function.
 - **Retries respect it.** Retry does not sleep a backoff that would leave no time for another
   attempt; it gives up and re-raises the last error instead.
+- **Waiting counts too.** Waiting for a [bulkhead](bulkhead.md) slot stops at the deadline. A
+  [fallback chain](fallback.md) stops before trying another target once the deadline has passed,
+  and limits a target without a policy to the time that remains.
+- **It is not the dependency's fault.** `DeadlineExceeded` is never retried, never counted by a
+  circuit breaker, and never moves a fallback chain on to the next target.
 - **Zero or negative budgets** count as already expired, which is convenient when a remaining
   budget is passed down from an upstream caller.
 

@@ -4,9 +4,16 @@ import math
 from collections.abc import Awaitable, Callable, Iterator
 from typing import Any, ParamSpec, TypeAlias, TypeVar
 
+from stayline.core._match import ErrorMatcher, matches
 from stayline.core.clock import Clock, RealClock
 from stayline.core.deadline import current_deadline
-from stayline.core.errors import ClockMismatch, DeadlineExceeded, NotAwaitable
+from stayline.core.errors import (
+    BreakerOpen,
+    BulkheadFull,
+    ClockMismatch,
+    DeadlineExceeded,
+    NotAwaitable,
+)
 from stayline.core.pipeline import RunContext, run_attempt
 from stayline.retry.backoff import Backoff, Exponential
 from stayline.retry.budget import RetryBudget
@@ -17,15 +24,17 @@ __all__ = ["Retry", "RetryOn"]
 P = ParamSpec("P")
 T = TypeVar("T")
 
-RetryOn: TypeAlias = (
-    type[BaseException] | tuple[type[BaseException], ...] | Callable[[BaseException], bool]
-)
+RetryOn: TypeAlias = ErrorMatcher
 """Which errors to retry: an exception type, a tuple of them, or a predicate."""
 
 # Errors that are never retried, whatever ``retry_on`` says: they report the caller's budget, a
-# programming error or a protective policy's decision, not a transient failure. (BreakerOpen
-# and BulkheadFull join this list when those policies are added.)
-_NEVER_RETRY: tuple[type[BaseException], ...] = (DeadlineExceeded, NotAwaitable)
+# programming error or a protective policy's decision, not a transient failure.
+_NEVER_RETRY: tuple[type[BaseException], ...] = (
+    BreakerOpen,
+    BulkheadFull,
+    DeadlineExceeded,
+    NotAwaitable,
+)
 
 
 class _Default:
@@ -46,8 +55,8 @@ class Retry:
     It stops early, without waiting, when:
 
     - the error is not retryable (``retry_on`` does not match it, or it is
-      ``DeadlineExceeded`` or ``NotAwaitable``; ``CancelledError`` and other non-``Exception``
-      errors always propagate at once);
+      ``DeadlineExceeded``, ``BreakerOpen``, ``BulkheadFull`` or ``NotAwaitable``;
+      ``CancelledError`` and other non-``Exception`` errors always propagate at once);
     - the current deadline would leave no time after the next backoff;
     - the retry budget is exhausted.
 
@@ -169,10 +178,7 @@ class Retry:
     def _is_retryable(self, error: Exception) -> bool:
         if isinstance(error, _NEVER_RETRY):
             return False
-        retry_on = self.retry_on
-        if isinstance(retry_on, type | tuple):
-            return isinstance(error, retry_on)
-        return retry_on(error)
+        return matches(error, self.retry_on)
 
     def _next_delay(
         self,

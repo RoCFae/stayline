@@ -54,6 +54,8 @@ Some errors are **never** retried, whatever `retry_on` says:
 
 - `DeadlineExceeded`: the caller's budget is spent; trying again cannot help.
 - `NotAwaitable`: a programming error (a sync function was passed in).
+- `BreakerOpen` and `BulkheadFull`: stayline itself refused the call to protect the dependency
+  or your service; retrying at once would only be refused again.
 - `CancelledError` and anything else that is not an `Exception`: they always propagate at once.
 
 A result can count as a failure too. With `retry_if_result`, a result for which the predicate

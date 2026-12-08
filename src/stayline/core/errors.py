@@ -4,14 +4,19 @@ Every error stayline raises on purpose derives from :class:`StaylineError`, so c
 catch the whole family with one ``except`` clause. Errors that mean "too slow" also derive from
 the built-in :class:`TimeoutError`, so ``except TimeoutError`` keeps working.
 
-Error classes take a plain message and add no constructor arguments, so they pickle cleanly
-across process boundaries.
+Error classes pickle cleanly, so they can cross process boundaries. Most take only a message;
+``FallbackExhausted`` also carries details and defines how to rebuild itself.
 """
 
+from collections.abc import Mapping
+
 __all__ = [
+    "BreakerOpen",
+    "BulkheadFull",
     "ClockMismatch",
     "DeadlineExceeded",
     "FakeClockNotIdle",
+    "FallbackExhausted",
     "NotAwaitable",
     "OperationTimeout",
     "StaylineError",
@@ -38,6 +43,24 @@ class DeadlineExceeded(StaylineError, TimeoutError):
     """
 
 
+class BreakerOpen(StaylineError):
+    """A circuit breaker rejected the call without running it.
+
+    Raised while the breaker is open, or while it is half-open and all its trial slots are in
+    use. It is a protective decision, not a failure of the dependency, so retry never retries
+    it and breakers do not count it.
+    """
+
+
+class BulkheadFull(StaylineError):
+    """A bulkhead rejected the call without running it.
+
+    Raised when every slot is taken and the call may not wait, the wait queue is full, or no
+    slot became free within ``max_wait``. It is a protective decision, not a failure of the
+    dependency, so retry never retries it and breakers do not count it.
+    """
+
+
 class ClockMismatch(StaylineError, ValueError):
     """Two time-dependent pieces in one call tree use different clocks.
 
@@ -61,3 +84,32 @@ class FakeClockNotIdle(StaylineError):
     This usually means some task sleeps in a loop forever (a heartbeat or a ticker). Drive such
     code with ``FakeClock.advance`` instead, or cancel the looping task first.
     """
+
+
+class FallbackExhausted(StaylineError):
+    """Every target of a fallback chain failed or was skipped.
+
+    Attributes:
+        errors: The error from each target that was tried, by target name, in chain order.
+        skipped: Names of the targets that were skipped because their breaker was open.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        errors: Mapping[str, BaseException],
+        skipped: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.errors: dict[str, BaseException] = dict(errors)
+        self.skipped = skipped
+
+    def __reduce__(self) -> tuple[object, ...]:
+        return (_rebuild_fallback_exhausted, (str(self), self.errors, self.skipped))
+
+
+def _rebuild_fallback_exhausted(
+    message: str, errors: Mapping[str, BaseException], skipped: tuple[str, ...]
+) -> FallbackExhausted:
+    return FallbackExhausted(message, errors=errors, skipped=skipped)

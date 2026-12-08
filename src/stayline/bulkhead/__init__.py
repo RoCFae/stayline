@@ -1,3 +1,5 @@
 """Concurrency limiter that bounds in-flight calls to a dependency."""
 
-__all__: list[str] = []
+from stayline.bulkhead.bulkhead import Bulkhead
+
+__all__ = ["Bulkhead"]

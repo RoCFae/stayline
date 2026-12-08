@@ -5,6 +5,8 @@ from typing import Any
 import pytest
 
 from stayline.core import (
+    BreakerOpen,
+    BulkheadFull,
     ClockMismatch,
     DeadlineExceeded,
     FakeClock,
@@ -163,10 +165,15 @@ async def test_retry_on_accepts_a_predicate() -> None:
     assert len(call.calls) == 2
 
 
-async def test_deadline_exceeded_is_never_retried() -> None:
+@pytest.mark.parametrize(
+    "error",
+    [DeadlineExceeded("out of time"), BreakerOpen("open"), BulkheadFull("full")],
+    ids=["deadline", "breaker-open", "bulkhead-full"],
+)
+async def test_protective_errors_are_never_retried(error: Exception) -> None:
     clock = FakeClock()
-    call = Flaky(clock, DeadlineExceeded("out of time"))
-    with pytest.raises(DeadlineExceeded):
+    call = Flaky(clock, error)
+    with pytest.raises(type(error)):
         await retry(clock, retry_on=lambda e: True).run(call)
     assert len(call.calls) == 1
 

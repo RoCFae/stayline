@@ -3,17 +3,29 @@ import pickle
 import pytest
 
 from stayline.core import (
+    BreakerOpen,
+    BulkheadFull,
     ClockMismatch,
     DeadlineExceeded,
     FakeClockNotIdle,
+    FallbackExhausted,
+    NotAwaitable,
     OperationTimeout,
     StaylineError,
 )
 
+ALL_ERRORS = [
+    BreakerOpen,
+    BulkheadFull,
+    ClockMismatch,
+    DeadlineExceeded,
+    FakeClockNotIdle,
+    NotAwaitable,
+    OperationTimeout,
+]
 
-@pytest.mark.parametrize(
-    "error_type", [ClockMismatch, DeadlineExceeded, FakeClockNotIdle, OperationTimeout]
-)
+
+@pytest.mark.parametrize("error_type", ALL_ERRORS)
 def test_every_error_is_a_stayline_error(error_type: type[StaylineError]) -> None:
     assert issubclass(error_type, StaylineError)
 
@@ -34,9 +46,15 @@ def test_clock_mismatch_is_a_value_error() -> None:
     assert issubclass(ClockMismatch, ValueError)
 
 
-@pytest.mark.parametrize(
-    "error_type", [ClockMismatch, DeadlineExceeded, FakeClockNotIdle, OperationTimeout]
-)
+def test_fallback_exhausted_is_a_stayline_error() -> None:
+    assert issubclass(FallbackExhausted, StaylineError)
+
+
+def test_not_awaitable_is_a_type_error() -> None:
+    assert issubclass(NotAwaitable, TypeError)
+
+
+@pytest.mark.parametrize("error_type", ALL_ERRORS)
 def test_errors_survive_pickling(error_type: type[StaylineError]) -> None:
     # Errors cross process boundaries in the sync adapters (Celery), so they must pickle.
     restored = pickle.loads(pickle.dumps(error_type("message")))
