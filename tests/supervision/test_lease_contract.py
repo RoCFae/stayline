@@ -191,3 +191,13 @@ async def test_an_extended_lease_expires_again_without_renewals(lease_env: Lease
     await env.store.extend("s1", token="r1", ttl=env.unit)
     await env.advance(1.5 * env.unit)
     assert [r.session_id for r in await env.store.list_expired()] == ["s1"]
+
+
+async def test_an_abandoned_claim_waits_from_when_the_claim_expired(lease_env: LeaseEnv) -> None:
+    env = lease_env
+    await acquire(env, "a", "t1", "w1", 1)
+    await acquire(env, "b", "t2", "w1", 2)
+    await env.advance(1.5 * env.unit)
+    await env.store.claim_expired("a", token="r1", claim_ttl=2 * env.unit)  # until 3.5
+    await env.advance(2.5 * env.unit)  # now 4: b waits since 2, a since 3.5
+    assert [r.session_id for r in await env.store.list_expired()] == ["b", "a"]

@@ -93,14 +93,14 @@ class MemoryLeaseStore:
         return True
 
     async def list_expired(self, *, limit: int = 100) -> list[SessionRecord]:
-        """Return up to ``limit`` expired, unclaimed leases, the longest expired first."""
+        """Return up to ``limit`` expired, unclaimed leases, the longest waiting first."""
         now = self.clock.monotonic()
         expired = [
             lease
             for lease in self._leases.values()
             if now >= lease.expires_at and not self._claimed(lease, now)
         ]
-        expired.sort(key=lambda lease: lease.expires_at)
+        expired.sort(key=_waiting_since)
         return [lease.record for lease in expired[:limit]]
 
     async def claim_expired(
@@ -132,3 +132,8 @@ class MemoryLeaseStore:
     def _holder(self, lease: _Lease, now: float) -> str | None:
         """The token allowed to release the lease now: the claim's if claimed, else the owner's."""
         return lease.claim_token if self._claimed(lease, now) else lease.token
+
+
+def _waiting_since(lease: _Lease) -> float:
+    """When an expired lease became available to reapers: its expiry, or its last claim's."""
+    return lease.claim_expires_at if lease.claim_token is not None else lease.expires_at

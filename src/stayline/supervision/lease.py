@@ -111,7 +111,11 @@ class LeaseStore(Protocol):
         ...
 
     async def list_expired(self, *, limit: int = 100) -> list[SessionRecord]:
-        """Return up to ``limit`` expired, unclaimed leases, the longest expired first."""
+        """Return up to ``limit`` expired, unclaimed leases, the longest waiting first.
+
+        A lease waits from its expiry, or, if a reaper claimed it and the claim expired, from
+        the claim's expiry.
+        """
         ...
 
     async def claim_expired(
