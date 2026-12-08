@@ -17,6 +17,12 @@ __all__ = [
     "Event",
     "FingerprintConflict",
     "HeartbeatFailed",
+    "LeaseLossCause",
+    "LeaseLost",
+    "LeaseRenewFailed",
+    "LeaseRenewed",
+    "LeaseTakenOver",
+    "LegStale",
     "LockLost",
     "LockRenewed",
     "OperationExecuted",
@@ -25,6 +31,10 @@ __all__ = [
     "RetriesExhausted",
     "RetryDenied",
     "RetryScheduled",
+    "SessionEndReason",
+    "SessionEnded",
+    "SessionEvent",
+    "SessionStarted",
     "TargetFailed",
     "TargetSkipped",
     "TargetSucceeded",
@@ -34,6 +44,13 @@ __all__ = [
 
 BreakerState: TypeAlias = Literal["closed", "open", "half_open"]
 """The state of a circuit breaker."""
+
+SessionEndReason: TypeAlias = Literal["completed", "stale", "lease_lost", "error", "cancelled"]
+"""Why a supervised session ended."""
+
+LeaseLossCause: TypeAlias = Literal["gone", "unreachable"]
+"""``"gone"``: the store says the lease expired or belongs to someone else. ``"unreachable"``:
+no renewal succeeded for a full ``lease_ttl``."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -302,3 +319,97 @@ class ResultNotStored(Event):
 
     key: str
     error: BaseException
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SessionEvent(Event):
+    """Base class for session supervision events.
+
+    ``policy_name`` is the supervisor's ``name`` and ``attempt`` is 0, as for every supervision
+    event.
+
+    Attributes:
+        session_id: The supervised session.
+        owner: The worker supervising it (the supervisor's ``owner``).
+    """
+
+    session_id: str
+    owner: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SessionStarted(SessionEvent):
+    """A supervised session started: its lease (if any) is held and its watchdog runs."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LegStale(SessionEvent):
+    """A leg showed no activity within its ``stale_after``; the session is declared stale.
+
+    Attributes:
+        leg: The leg whose limit ran out.
+        silent_for: Seconds since the leg's latest activity, or ``None`` if it never showed
+            any (its countdown started with the session).
+    """
+
+    leg: str
+    silent_for: float | None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SessionEnded(SessionEvent):
+    """A supervised session ended and released its lease.
+
+    Attributes:
+        reason: ``"completed"`` (the body finished), ``"stale"``, ``"lease_lost"``, ``"error"``
+            (the body raised) or ``"cancelled"`` (cancelled from outside).
+    """
+
+    reason: SessionEndReason
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LeaseRenewed(SessionEvent):
+    """The supervisor renewed the session's lease and saved its latest activity."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LeaseRenewFailed(SessionEvent):
+    """The lease store could not be reached to renew the lease; the supervisor tries again.
+
+    Whether the lease is still held is unknown. Once the time since the last successful renewal
+    reaches ``lease_ttl``, the lease counts as lost and ``LeaseLost`` follows.
+
+    Attributes:
+        error: The error the store raised.
+    """
+
+    error: BaseException
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LeaseLost(SessionEvent):
+    """The session no longer holds its lease.
+
+    Attributes:
+        cause: ``"gone"`` if the store said the lease expired or belongs to someone else,
+            ``"unreachable"`` if no renewal succeeded for a full ``lease_ttl``.
+        action: ``"cancel"`` if the session body was cancelled, ``"continue"`` if it was left
+            to run.
+    """
+
+    cause: LeaseLossCause
+    action: Literal["continue", "cancel"]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LeaseTakenOver(SessionEvent):
+    """A session took over an expired lease left by another owner, probably a dead worker.
+
+    The old record was replaced. A reaper may not have cleaned up after the old owner yet.
+
+    Attributes:
+        previous_owner: The owner named in the expired lease.
+    """
+
+    previous_owner: str
