@@ -32,10 +32,6 @@ build-backend = "uv_build"
 target-version = "py311"
 line-length = 100
 
-[tool.ruff.format]
-# The plan's API sketches are hand-aligned design notes, not code to format.
-exclude = ["docs/PLAN.md"]
-
 [tool.ruff.lint]
 select = [
     "E",     # pycodestyle errors

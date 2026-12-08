@@ -6,9 +6,11 @@ from stayline.core.errors import (
     ClockMismatch,
     DeadlineExceeded,
     FakeClockNotIdle,
+    NotAwaitable,
     OperationTimeout,
     StaylineError,
 )
+from stayline.core.pipeline import Layer, Pipeline, RunContext
 
 __all__ = [
     "Clock",
@@ -18,8 +20,12 @@ __all__ = [
     "DeadlineScope",
     "FakeClock",
     "FakeClockNotIdle",
+    "Layer",
+    "NotAwaitable",
     "OperationTimeout",
+    "Pipeline",
     "RealClock",
+    "RunContext",
     "StaylineError",
     "current_deadline",
     "deadline",

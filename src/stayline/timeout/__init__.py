@@ -1,3 +1,5 @@
 """Per-attempt timeouts driven by the injectable clock."""
 
-__all__: list[str] = []
+from stayline.timeout.timeout import Timeout
+
+__all__ = ["Timeout"]
