@@ -24,6 +24,11 @@ classifiers = [
     "Typing :: Typed",
 ]
 
+[project.optional-dependencies]
+redis = [
+    "redis>=5",
+]
+
 [build-system]
 requires = ["uv_build>=0.13.13,<0.14.0"]
 build-backend = "uv_build"
@@ -60,15 +65,29 @@ convention = "google"
 python_version = "3.11"
 strict = true
 files = ["src"]
+# Name modules by their path (src/stayline/... is stayline...; tests/... is tests...), so test
+# folders without __init__.py can share file names such as conftest.py.
+explicit_package_bases = true
+mypy_path = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "src"]
-# Repo root on sys.path so tests can import the top-level `sim` package.
+# Repo root on sys.path so tests can import the top-level `sim` package and shared test helpers
+# (for example `tests.idempotency.support`).
 pythonpath = ["."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-addopts = ["-ra", "--strict-markers", "--strict-config", "--doctest-modules"]
+addopts = [
+    "-ra",
+    "--strict-markers",
+    "--strict-config",
+    "--doctest-modules",
+    "--import-mode=importlib",
+]
 xfail_strict = true
+markers = [
+    "redis: needs a Redis 7 server at REDIS_URL; skipped when unreachable, unless REQUIRE_REDIS=1",
+]
 filterwarnings = ["error"]
 
 [dependency-groups]
@@ -77,5 +96,6 @@ dev = [
     "mypy>=2.4.1",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
+    "redis>=8.2.0",
     "ruff>=0.17.6",
 ]

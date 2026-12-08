@@ -4,17 +4,20 @@ Async-first resilience for Python code that calls unreliable dependencies.
 
 stayline wraps calls to services that are slow, flaky or briefly down in composable policies:
 per-attempt timeouts, an overall deadline, retries with backoff, jitter and a retry budget,
-circuit breakers, bulkheads and fallback chains. Everything time-dependent runs on an injectable
-clock, so the behavior is deterministic in tests.
+circuit breakers, bulkheads and fallback chains. Its idempotency helpers turn at-least-once
+delivery into effectively-once effects. Everything time-dependent runs on an injectable clock, so
+the behavior is deterministic in tests.
 
 > **Status: pre-alpha.** Timeouts, deadlines, retry, circuit breakers, bulkheads, fallback
-> chains and the policy pipeline are available. Idempotency helpers, session supervision and a
-> fault-injecting simulator are planned. The API may change before the first release.
+> chains, the policy pipeline and idempotency (memory and Redis stores) are available. Session
+> supervision and a fault-injecting simulator are planned. The API may change before the first
+> release.
 
 ## Highlights
 
 - **Async-first.** Built on `asyncio`, fully typed (`mypy --strict`), Python 3.11+.
-- **No runtime dependencies.** The core uses only the standard library.
+- **No runtime dependencies.** The core uses only the standard library. Redis support is an
+  optional extra.
 - **Timeouts that know who fired.** `OperationTimeout` when the per-attempt limit fires,
   `DeadlineExceeded` when the caller's overall budget runs out. Both are `TimeoutError`s.
   Cancellation from outside is never mistaken for a timeout.
@@ -24,6 +27,10 @@ clock, so the behavior is deterministic in tests.
   failing and probes it carefully before trusting it again. A bulkhead caps concurrent calls so
   one slow dependency cannot use up everything. A fallback chain moves to the next provider and
   skips the ones whose breaker is open.
+- **Duplicates handled honestly.** `@idempotent` runs an operation once per key and replays its
+  result to duplicate deliveries, across processes with the Redis store. The docs state exactly
+  what that guarantees: effectively-once effects, not exactly-once, and the cases where an
+  effect can still repeat.
 - **Deterministic tests.** `FakeClock` turns a minute of timeouts and backoff into milliseconds
   of test time, with no real sleeping.
 - **Telemetry as data.** Every attempt, retry decision, fired timeout, breaker state change and
@@ -79,6 +86,7 @@ breaker opens and calls fail fast for 10 seconds; at most 50 calls run at once.
 - [Bulkhead](docs/bulkhead.md)
 - [Fallback chain](docs/fallback.md)
 - [Policies, pipelines and telemetry](docs/policy.md)
+- [Idempotency](docs/idempotency.md)
 - [Testing with the fake clock](docs/testing.md)
 
 ## Development
@@ -91,6 +99,11 @@ uv run pytest                             # tests (including docstring and docs 
 uv run ruff check . && uv run ruff format .
 uv run mypy src
 ```
+
+The Redis tests need a Redis 7 server at `REDIS_URL` (default `redis://localhost:6379/0`). Start
+a throwaway one with `docker run --rm -p 6379:6379 redis:7`. Without it those tests are skipped,
+with the reason in the test summary. CI sets `REQUIRE_REDIS=1`, which turns the skip into a
+failure.
 
 ## License
 
