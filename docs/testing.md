@@ -70,7 +70,11 @@ With pytest and pytest-asyncio, the same function runs as an async test without 
 - **Drive periodic code with `advance`.** `run_until_idle` is for code that eventually stops
   sleeping. For a loop that sleeps forever, call `advance` with the span you want to observe.
 - **Only time-based waiting is faked.** Code that waits on real I/O or threads is not driven by
-  the fake clock.
+  the fake clock. The Redis idempotency store expires keys on the Redis server, in real time;
+  test idempotent code against a `MemoryStore(clock=clock)` (see
+  [idempotency](idempotency.md#testing)).
+- **Heartbeats keep sleeping.** An idempotent call renews its lock while it runs, so
+  `run_until_idle` returns only after the call finishes. That is usually what you want.
 - **Deep chains of awaits.** After waking each sleeper, the fake clock yields to the event loop a
   few times (`settle_steps`, default 20) so woken tasks can run and schedule their next sleep. If
   a woken task needs more event-loop turns than that before it sleeps again, raise

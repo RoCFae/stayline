@@ -9,8 +9,14 @@ from stayline.core import (
     DeadlineExceeded,
     FakeClockNotIdle,
     FallbackExhausted,
+    IdempotencyConflict,
+    IdempotencyInProgress,
+    IdempotencyLockLost,
     NotAwaitable,
+    NotSerializable,
     OperationTimeout,
+    ReplayedFailure,
+    ResultNotReplayable,
     StaylineError,
 )
 
@@ -20,8 +26,13 @@ ALL_ERRORS = [
     ClockMismatch,
     DeadlineExceeded,
     FakeClockNotIdle,
+    IdempotencyConflict,
+    IdempotencyInProgress,
+    IdempotencyLockLost,
     NotAwaitable,
+    NotSerializable,
     OperationTimeout,
+    ResultNotReplayable,
 ]
 
 
@@ -60,3 +71,10 @@ def test_errors_survive_pickling(error_type: type[StaylineError]) -> None:
     restored = pickle.loads(pickle.dumps(error_type("message")))
     assert type(restored) is error_type
     assert str(restored) == "message"
+
+
+def test_replayed_failure_keeps_its_details_and_pickles() -> None:
+    error = ReplayedFailure("PaymentDeclined", "card declined")
+    assert str(error) == "PaymentDeclined: card declined"
+    restored = pickle.loads(pickle.dumps(error))
+    assert (restored.error_type, restored.message) == ("PaymentDeclined", "card declined")

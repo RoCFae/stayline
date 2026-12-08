@@ -13,7 +13,15 @@ __all__ = [
     "AttemptSucceeded",
     "BreakerState",
     "BreakerStateChanged",
+    "DuplicateInProgress",
     "Event",
+    "FingerprintConflict",
+    "HeartbeatFailed",
+    "LockLost",
+    "LockRenewed",
+    "OperationExecuted",
+    "ResultNotStored",
+    "ResultReplayed",
     "RetriesExhausted",
     "RetryDenied",
     "RetryScheduled",
@@ -180,3 +188,117 @@ class TargetSucceeded(Event):
     """
 
     target: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OperationExecuted(Event):
+    """An idempotent call acquired the key's lock and runs the operation.
+
+    ``policy_name`` is the decorator's ``name`` and ``attempt`` is 0, as for every idempotency
+    event.
+
+    Attributes:
+        key: The idempotency key.
+    """
+
+    key: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ResultReplayed(Event):
+    """A duplicate call got the stored outcome instead of running the operation again.
+
+    Attributes:
+        key: The idempotency key.
+        outcome: ``"completed"`` if a result was returned, ``"failed"`` if a stored failure was
+            raised again, ``"not_replayable"`` if the operation completed but its result could
+            not be stored (the duplicate gets ``ResultNotReplayable``).
+    """
+
+    key: str
+    outcome: Literal["completed", "failed", "not_replayable"]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class DuplicateInProgress(Event):
+    """A duplicate call found the operation still running under another call's lock.
+
+    Reported once per call, when it first finds the lock taken.
+
+    Attributes:
+        key: The idempotency key.
+    """
+
+    key: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FingerprintConflict(Event):
+    """An idempotency key was reused with a different payload; the call was refused.
+
+    Attributes:
+        key: The idempotency key.
+    """
+
+    key: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LockRenewed(Event):
+    """The heartbeat extended the lock of a running idempotent operation.
+
+    Attributes:
+        key: The idempotency key.
+    """
+
+    key: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LockLost(Event):
+    """A running idempotent operation no longer holds its lock.
+
+    The lock expired or another call took it over. The result of this call is not stored, so
+    the other call's record is never overwritten.
+
+    Attributes:
+        key: The idempotency key.
+        action: ``"continue"`` if the operation was left to finish, ``"cancel"`` if it was
+            cancelled.
+    """
+
+    key: str
+    action: Literal["continue", "cancel"]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HeartbeatFailed(Event):
+    """The heartbeat could not reach the store to renew the lock; it tries again.
+
+    Whether the lock is still held is unknown. Once the time since the last successful renewal
+    reaches ``lock_ttl``, the lock counts as lost and ``LockLost`` follows.
+
+    Attributes:
+        key: The idempotency key.
+        error: The error the store raised.
+    """
+
+    key: str
+    error: BaseException
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ResultNotStored(Event):
+    """The operation completed, but its result could not be stored.
+
+    The codec could not encode it, or the store rejected it. The key is stored as completed
+    without a result, so the operation does not run again; duplicates get
+    ``ResultNotReplayable``.
+
+    Attributes:
+        key: The idempotency key.
+        error: The codec's or the store's error.
+    """
+
+    key: str
+    error: BaseException

@@ -17,8 +17,14 @@ __all__ = [
     "DeadlineExceeded",
     "FakeClockNotIdle",
     "FallbackExhausted",
+    "IdempotencyConflict",
+    "IdempotencyInProgress",
+    "IdempotencyLockLost",
     "NotAwaitable",
+    "NotSerializable",
     "OperationTimeout",
+    "ReplayedFailure",
+    "ResultNotReplayable",
     "StaylineError",
 ]
 
@@ -75,6 +81,68 @@ class NotAwaitable(StaylineError, TypeError):
     Policies only run async callables. Wrap blocking code with ``asyncio.to_thread`` first.
     Note that by the time this is raised the function has already run once, because only its
     return value reveals that it is not async. This error is never retried.
+    """
+
+
+class IdempotencyConflict(StaylineError):
+    """An idempotency key was reused with a different payload.
+
+    The same key must always describe the same operation. A different fingerprint for a known
+    key usually means a client bug (a reused key), so the call is refused instead of replaying
+    an unrelated result.
+    """
+
+
+class IdempotencyInProgress(StaylineError):
+    """Another call with the same idempotency key is still running.
+
+    Raised at once by default, or after ``wait`` seconds when ``@idempotent(wait=...)`` is set
+    and the first call has not finished by then.
+    """
+
+
+class IdempotencyLockLost(StaylineError):
+    """The idempotency lock was lost while the operation ran, and the work was cancelled.
+
+    Raised only with ``@idempotent(on_lock_lost="cancel")``. The lock expired or another call
+    took it over, so this call stopped instead of finishing work another call may also be doing.
+    Side effects already made are not undone.
+    """
+
+
+class ReplayedFailure(StaylineError):
+    """A stored failure replayed for a duplicate call (``@idempotent(replay_failures=True)``).
+
+    The original exception object is not stored, only its type name and message.
+
+    Attributes:
+        error_type: The class name of the original exception.
+        message: The original exception's message.
+    """
+
+    def __init__(self, error_type: str, message: str) -> None:
+        super().__init__(f"{error_type}: {message}")
+        self.error_type = error_type
+        self.message = message
+
+    def __reduce__(self) -> tuple[object, ...]:
+        return (type(self), (self.error_type, self.message))
+
+
+class ResultNotReplayable(StaylineError):
+    """The operation for this key already completed, but its result could not be stored.
+
+    The first call's result could not be encoded, so there is nothing to replay. The operation
+    is not run again, because its side effects already happened; the key is blocked for
+    ``result_ttl``. Fix the codec (or the result type) for new keys.
+    """
+
+
+class NotSerializable(StaylineError, TypeError):
+    """A value could not be turned into stored data.
+
+    Raised when an idempotent result cannot be encoded by the codec, or the arguments cannot be
+    fingerprinted. The message says which hook to pass (``codec=`` or ``fingerprint=``).
     """
 
 
