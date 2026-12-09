@@ -5,10 +5,15 @@ catch the whole family with one ``except`` clause. Errors that mean "too slow" a
 the built-in :class:`TimeoutError`, so ``except TimeoutError`` keeps working.
 
 Error classes pickle cleanly, so they can cross process boundaries. Most take only a message;
-``FallbackExhausted`` also carries details and defines how to rebuild itself.
+``FallbackExhausted`` and ``SessionStale`` also carry details and define how to rebuild
+themselves.
 """
 
 from collections.abc import Mapping
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from stayline.supervision.report import DropReport
 
 __all__ = [
     "BreakerOpen",
@@ -20,11 +25,14 @@ __all__ = [
     "IdempotencyConflict",
     "IdempotencyInProgress",
     "IdempotencyLockLost",
+    "LeaseHeld",
     "NotAwaitable",
     "NotSerializable",
     "OperationTimeout",
     "ReplayedFailure",
     "ResultNotReplayable",
+    "SessionLeaseLost",
+    "SessionStale",
     "StaylineError",
 ]
 
@@ -181,3 +189,43 @@ def _rebuild_fallback_exhausted(
     message: str, errors: Mapping[str, BaseException], skipped: tuple[str, ...]
 ) -> FallbackExhausted:
     return FallbackExhausted(message, errors=errors, skipped=skipped)
+
+
+class SessionStale(StaylineError):
+    """A supervised session went quiet: a leg showed no activity within its ``stale_after``.
+
+    The body of ``async with supervisor.session(...)`` was cancelled. Reconnecting is up to the
+    caller. Not a ``TimeoutError``: a dead stream is not a slow call, and retrying the same
+    connection blindly is rarely right.
+
+    Attributes:
+        report: What the supervisor observed when it declared the session stale.
+    """
+
+    def __init__(self, message: str, *, report: "DropReport") -> None:
+        super().__init__(message)
+        self.report = report
+
+    def __reduce__(self) -> tuple[object, ...]:
+        return (_rebuild_session_stale, (str(self), self.report))
+
+
+def _rebuild_session_stale(message: str, report: "DropReport") -> SessionStale:
+    return SessionStale(message, report=report)
+
+
+class LeaseHeld(StaylineError):
+    """Another live owner holds the lease for this session ID.
+
+    Raised when a session is entered while another worker's lease on the same ID has not
+    expired. An expired lease does not block: it is taken over.
+    """
+
+
+class SessionLeaseLost(StaylineError):
+    """The session's lease was lost while the session ran, and its body was cancelled.
+
+    The lease expired, was taken over, or could not be renewed for a full ``lease_ttl``. A
+    reaper may already be cleaning the session up, so the body stops instead of carrying on.
+    Raised only with ``on_lease_lost="cancel"`` (the default).
+    """

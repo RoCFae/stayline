@@ -5,13 +5,14 @@ Async-first resilience for Python code that calls unreliable dependencies.
 stayline wraps calls to services that are slow, flaky or briefly down in composable policies:
 per-attempt timeouts, an overall deadline, retries with backoff, jitter and a retry budget,
 circuit breakers, bulkheads and fallback chains. Its idempotency helpers turn at-least-once
-delivery into effectively-once effects. Everything time-dependent runs on an injectable clock, so
-the behavior is deterministic in tests.
+delivery into effectively-once effects, and session supervision detects dead streams and dead
+workers in long-lived sessions. Everything time-dependent runs on an injectable clock, so the
+behavior is deterministic in tests.
 
 > **Status: pre-alpha.** Timeouts, deadlines, retry, circuit breakers, bulkheads, fallback
-> chains, the policy pipeline and idempotency (memory and Redis stores) are available. Session
-> supervision and a fault-injecting simulator are planned. The API may change before the first
-> release.
+> chains, the policy pipeline, idempotency and session supervision (watchdog and leases, with
+> memory and Redis stores) are available. A reaper, a reconnect policy, drop attribution and a
+> fault-injecting simulator are planned. The API may change before the first release.
 
 ## Highlights
 
@@ -31,6 +32,10 @@ the behavior is deterministic in tests.
   result to duplicate deliveries, across processes with the Redis store. The docs state exactly
   what that guarantees: effectively-once effects, not exactly-once, and the cases where an
   effect can still repeat.
+- **Dead streams and dead workers noticed.** A watchdog notices a leg of a streaming session
+  that goes quiet without a close frame, and cancels the session with a report of each leg's
+  latest activity. Leases show which worker owns each session, so a dead worker's sessions can
+  be found and cleaned up.
 - **Deterministic tests.** `FakeClock` turns a minute of timeouts and backoff into milliseconds
   of test time, with no real sleeping.
 - **Telemetry as data.** Every attempt, retry decision, fired timeout, breaker state change and
@@ -87,6 +92,7 @@ breaker opens and calls fail fast for 10 seconds; at most 50 calls run at once.
 - [Fallback chain](docs/fallback.md)
 - [Policies, pipelines and telemetry](docs/policy.md)
 - [Idempotency](docs/idempotency.md)
+- [Session supervision](docs/supervision.md)
 - [Testing with the fake clock](docs/testing.md)
 
 ## Development

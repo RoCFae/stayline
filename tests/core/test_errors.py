@@ -12,13 +12,17 @@ from stayline.core import (
     IdempotencyConflict,
     IdempotencyInProgress,
     IdempotencyLockLost,
+    LeaseHeld,
     NotAwaitable,
     NotSerializable,
     OperationTimeout,
     ReplayedFailure,
     ResultNotReplayable,
+    SessionLeaseLost,
+    SessionStale,
     StaylineError,
 )
+from stayline.supervision import DropReport
 
 ALL_ERRORS = [
     BreakerOpen,
@@ -29,10 +33,12 @@ ALL_ERRORS = [
     IdempotencyConflict,
     IdempotencyInProgress,
     IdempotencyLockLost,
+    LeaseHeld,
     NotAwaitable,
     NotSerializable,
     OperationTimeout,
     ResultNotReplayable,
+    SessionLeaseLost,
 ]
 
 
@@ -78,3 +84,22 @@ def test_replayed_failure_keeps_its_details_and_pickles() -> None:
     assert str(error) == "PaymentDeclined: card declined"
     restored = pickle.loads(pickle.dumps(error))
     assert (restored.error_type, restored.message) == ("PaymentDeclined", "card declined")
+
+
+def test_session_stale_carries_its_report_and_pickles() -> None:
+    report = DropReport(
+        session_id="call-1", stale_leg="model", last_seen={"caller": 10.0, "model": None}
+    )
+    error = SessionStale("session 'call-1' went stale", report=report)
+    assert issubclass(SessionStale, StaylineError)
+    assert error.report is report
+
+    restored = pickle.loads(pickle.dumps(error))
+    assert type(restored) is SessionStale
+    assert str(restored) == "session 'call-1' went stale"
+    assert restored.report == report
+
+
+def test_session_stale_is_not_a_timeout_error() -> None:
+    # Retry policies retry TimeoutError by default; a dead stream must not be retried blindly.
+    assert not issubclass(SessionStale, TimeoutError)
