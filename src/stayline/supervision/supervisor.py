@@ -13,7 +13,6 @@ from typing import Any, Literal, TypeAlias
 from stayline.core.clock import Clock, RealClock
 from stayline.core.errors import LeaseHeld, SessionLeaseLost, SessionStale
 from stayline.supervision.lease import LeaseStore
-from stayline.supervision.report import DropReport
 from stayline.supervision.watchdog import Watchdog
 from stayline.telemetry.events import (
     LeaseLossCause,
@@ -21,6 +20,9 @@ from stayline.telemetry.events import (
     LeaseRenewed,
     LeaseRenewFailed,
     LeaseTakenOver,
+    LegRecovered,
+    LegRecovering,
+    LegRecoveryFailed,
     LegStale,
     SessionEnded,
     SessionEndReason,
@@ -28,11 +30,15 @@ from stayline.telemetry.events import (
     SessionStarted,
 )
 from stayline.telemetry.listener import Listener, emit
+from stayline.telemetry.reports import DropReport
 
-__all__ = ["OnStale", "Session", "SessionSupervisor"]
+__all__ = ["OnStale", "Recover", "Session", "SessionSupervisor"]
 
 OnStale: TypeAlias = Callable[[DropReport], Awaitable[None]]
 """Called with the report when a session goes stale, before its body is cancelled."""
+
+Recover: TypeAlias = Callable[[], Awaitable[object]]
+"""Replaces a stale leg's connection; returning means the leg is back, raising that it is not."""
 
 _log = logging.getLogger(__name__)
 
@@ -97,6 +103,8 @@ class SessionSupervisor:
             after up to ``lease_ttl`` plus the reaper's interval.
         on_lease_lost: ``"cancel"`` (default) or ``"continue"``.
         owner: Names this worker in lease records. Defaults to ``hostname:pid``.
+        tie_window: Drop reports name a first silent leg only if it went quiet more than this
+            many seconds before the next one.
         name: Reported as ``policy_name`` in every event.
         listener: Receives the session events.
         clock: Measures silence, renewal intervals and timeouts. An explicit clock wins;
@@ -116,6 +124,7 @@ class SessionSupervisor:
         lease_ttl: float = 15.0,
         on_lease_lost: Literal["cancel", "continue"] = "cancel",
         owner: str | None = None,
+        tie_window: float = 0.5,
         name: str = "supervisor",
         listener: Listener | None = None,
         clock: Clock | None = None,
@@ -133,6 +142,7 @@ class SessionSupervisor:
         self.lease_ttl = lease_ttl
         self.on_lease_lost = on_lease_lost
         self.owner = owner if owner is not None else default_owner()
+        self.tie_window = tie_window
         self.name = name
         self.listener = listener
 
@@ -146,8 +156,18 @@ class SessionSupervisor:
         legs: Mapping[str, float],
         startup_grace: float = 0.0,
         metadata: Mapping[str, str] | None = None,
+        recover: Mapping[str, Recover] | None = None,
+        max_recoveries: int = 3,
     ) -> "Session":
         """Supervise one session for the duration of an ``async with`` block.
+
+        A leg listed in ``recover`` does not end the session when it goes stale. Its recovery
+        function runs instead, in its own task, while the body keeps running and the other
+        legs stay watched. The function must tear down the dead connection and open a new one:
+        a body blocked on a half-open socket only unblocks when that socket fails, and must
+        then switch to the new connection, usually through a wrapper object. When the function
+        returns, the leg's countdown restarts. If it raises, or the leg goes stale more than
+        ``max_recoveries`` times, the session ends with ``SessionStale`` as usual.
 
         Args:
             session_id: Identifies the session, and its lease.
@@ -156,12 +176,28 @@ class SessionSupervisor:
             startup_grace: Extra seconds each leg gets before its first activity.
             metadata: Strings saved in the lease record for a reaper, such as the IDs of the
                 vendor connections to close if this worker dies.
+            recover: Recovery functions by leg name, for legs that can be reconnected without
+                ending the session. A :class:`ReconnectPolicy` is a natural fit:
+                ``recover={"model": lambda: reconnect.run(connect_model)}``.
+            max_recoveries: How many times each leg may be recovered in this session.
 
         Raises:
-            ValueError: For invalid legs or ``startup_grace`` (see :class:`Watchdog`).
+            ValueError: For invalid legs or ``startup_grace`` (see :class:`Watchdog`), a
+                ``recover`` entry for an unknown leg, or a negative ``max_recoveries``.
         """
-        watchdog = Watchdog(session_id, legs, startup_grace=startup_grace, clock=self.clock)
-        return Session(self, watchdog, dict(metadata or {}))
+        unknown = sorted(set(recover or {}) - set(legs))
+        if unknown:
+            raise ValueError(f"recover names legs that are not in legs: {unknown}")
+        if max_recoveries < 0:
+            raise ValueError(f"max_recoveries must not be negative, got {max_recoveries!r}")
+        watchdog = Watchdog(
+            session_id,
+            legs,
+            startup_grace=startup_grace,
+            tie_window=self.tie_window,
+            clock=self.clock,
+        )
+        return Session(self, watchdog, dict(metadata or {}), dict(recover or {}), max_recoveries)
 
 
 class Session:
@@ -179,9 +215,19 @@ class Session:
     """
 
     def __init__(
-        self, supervisor: SessionSupervisor, watchdog: Watchdog, metadata: dict[str, str]
+        self,
+        supervisor: SessionSupervisor,
+        watchdog: Watchdog,
+        metadata: dict[str, str],
+        recover: dict[str, Recover],
+        max_recoveries: int,
     ) -> None:
         self._sup = supervisor
+        self._recover = recover
+        self._max_recoveries = max_recoveries
+        self._recoveries: dict[str, int] = dict.fromkeys(recover, 0)
+        self._recovering: set[asyncio.Task[None]] = set()
+        self._stale_cause: BaseException | None = None
         self.watchdog = watchdog
         self.session_id = watchdog.session_id
         self._metadata = metadata
@@ -205,6 +251,17 @@ class Session:
             ValueError: If ``leg`` is not one of the session's legs (while it runs).
         """
         self.watchdog.beat(leg)
+
+    def record_close(self, leg: str, *, code: int | None = None, reason: str = "") -> None:
+        """Record a close frame received on ``leg``, as evidence for the drop report.
+
+        Only the first close per leg is kept, and after the session ended this does nothing.
+        It does not end the session or count as activity.
+
+        Raises:
+            ValueError: If ``leg`` is not one of the session's legs (while it runs).
+        """
+        self.watchdog.record_close(leg, code=code, reason=reason)
 
     def last_seen(self) -> dict[str, float | None]:
         """Each leg's latest activity as wall-clock time, or ``None``."""
@@ -235,7 +292,7 @@ class Session:
         traceback: TracebackType | None,
     ) -> bool | None:
         self.watchdog.close()
-        for monitor in self._monitors:
+        for monitor in [*self._monitors, *self._recovering]:
             monitor.cancel()
         await self._stop_monitors()
         assert self._task is not None
@@ -260,12 +317,12 @@ class Session:
         await self._release()
         self._emit(SessionEnded, reason=reason)
         if error is not None:
-            raise error from exc
+            raise error from (self._stale_cause if self._stale_cause is not None else exc)
         return None
 
     async def _stop_monitors(self) -> None:
         """Wait for the cancelled monitors to finish, so none is left pending."""
-        results = await asyncio.gather(*self._monitors, return_exceptions=True)
+        results = await asyncio.gather(*self._monitors, *self._recovering, return_exceptions=True)
         for result in results:
             if isinstance(result, Exception):
                 _log.error("a monitor of session %r failed", self.session_id, exc_info=result)
@@ -342,11 +399,46 @@ class Session:
     # --- staleness ----------------------------------------------------------------------------
 
     async def _watch(self) -> None:
-        report = await self.watchdog.wait_stale()
-        self._emit(LegStale, leg=report.stale_leg, silent_for=report.silent_for(report.stale_leg))
+        while True:
+            report = await self.watchdog.wait_stale()
+            leg = report.stale_leg
+            if leg in self._recover and self._recoveries[leg] < self._max_recoveries:
+                self._start_recovery(leg, report)
+                continue
+            await self._go_stale(report)
+            return
+
+    def _start_recovery(self, leg: str, report: DropReport) -> None:
+        """Run ``leg``'s recovery in its own task while the other legs stay watched."""
+        self._recoveries[leg] += 1
+        attempt = self._recoveries[leg]
+        self.watchdog.suspend(leg)
+        self._emit(LegRecovering, attempt=attempt, leg=leg, report=report)
+        task = asyncio.create_task(self._recover_leg(leg, attempt))
+        self._recovering.add(task)
+        task.add_done_callback(self._recovering.discard)
+
+    async def _recover_leg(self, leg: str, attempt: int) -> None:
+        started = self._sup.clock.monotonic()
+        try:
+            await self._recover[leg]()
+        except Exception as error:
+            self._emit(LegRecoveryFailed, attempt=attempt, leg=leg, error=error)
+            await self._go_stale(self.watchdog.report(leg), cause=error)
+            return
+        self._emit(
+            LegRecovered, attempt=attempt, leg=leg, duration=self._sup.clock.monotonic() - started
+        )
+        self.watchdog.resume(leg)
+
+    async def _go_stale(self, report: DropReport, *, cause: BaseException | None = None) -> None:
+        """Declare the session stale: report it, call ``on_stale``, then cancel the body."""
+        leg = report.stale_leg
+        self._emit(LegStale, leg=leg, silent_for=report.silent_for(leg))
         if not self._claim("stale"):
-            return  # the lease was lost first; that is the cause
+            return  # another cause got there first
         self._report = report
+        self._stale_cause = cause
         if self._sup.on_stale is not None:
             await self._call_on_stale(self._sup.on_stale(report))
         self._cancel()
@@ -392,22 +484,27 @@ class Session:
     def _error(self) -> SessionStale | SessionLeaseLost:
         if self._cause == "stale":
             assert self._report is not None
+            leg = self._report.stale_leg
+            why = (
+                "could not be recovered"
+                if self._stale_cause is not None
+                else "showed no activity within its limit"
+            )
             return SessionStale(
-                f"session {self.session_id!r} went stale: leg {self._report.stale_leg!r} showed "
-                "no activity within its limit",
+                f"session {self.session_id!r} went stale: leg {leg!r} {why}",
                 report=self._report,
             )
         return SessionLeaseLost(
             f"lost the lease for session {self.session_id!r}; the session was cancelled"
         )
 
-    def _emit(self, event_type: type[SessionEvent], **fields: Any) -> None:
+    def _emit(self, event_type: type[SessionEvent], *, attempt: int = 0, **fields: Any) -> None:
         sup = self._sup
         emit(
             sup.listener,
             event_type(
                 policy_name=sup.name,
-                attempt=0,
+                attempt=attempt,
                 at=sup.clock.monotonic(),
                 session_id=self.session_id,
                 owner=sup.owner,

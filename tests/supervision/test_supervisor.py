@@ -166,6 +166,13 @@ async def test_a_quiet_leg_cancels_the_body_and_raises_session_stale() -> None:
         stale_leg="caller",
         last_seen={"caller": WALL, "model": WALL},
         detected_at=WALL + 2.0,
+        first_silent_leg=None,  # both went quiet at the same moment
+        evidence=(
+            "caller: last activity 2 s before detection",
+            "model: last activity 2 s before detection",
+            "caller and model went quiet within 0.5 s of each other; "
+            "which was first cannot be told apart",
+        ),
     )
     assert reports == [(2.0, report, True)]  # on_stale ran first, while the body still ran
     assert isinstance(caught.value.__cause__, asyncio.CancelledError)
@@ -174,6 +181,36 @@ async def test_a_quiet_leg_cancels_the_body_and_raises_session_stale() -> None:
     assert ended(events) == "stale"
     assert await store.get("call-1") is None
     assert clock.pending_sleepers == 0
+
+
+async def test_the_report_names_the_first_silent_leg_and_its_close_frame() -> None:
+    clock, _, supervisor, _ = setup()
+
+    async def call() -> None:
+        async with supervisor.session("call-1", legs={"caller": 6.0, "model": 3.0}) as s:
+            s.beat("model")
+            s.beat("caller")
+            await clock.sleep(1.0)
+            s.beat("caller")  # the model went quiet at t=0, the caller at t=1
+            s.record_close("model", code=1006, reason="abnormal closure")
+            await clock.sleep(60)
+
+    task = asyncio.create_task(call())
+    await clock.advance(3.0)  # the model's limit runs out at t=3
+    with pytest.raises(SessionStale) as caught:
+        await task
+    report = caught.value.report
+    assert (report.stale_leg, report.first_silent_leg) == ("model", "model")
+    assert report.close_codes["model"].code == 1006
+    assert report.evidence[-1] == "model went quiet first, 1 s before caller"
+
+
+async def test_record_close_after_the_session_ended_is_ignored() -> None:
+    _, _, supervisor, _ = setup()
+    async with supervisor.session("call-1", legs={"caller": 2.0}) as session:
+        pass
+    session.record_close("caller", code=1000)  # a close frame racing with the exit
+    session.record_close("modle", code=1000)
 
 
 async def test_startup_grace_gives_slow_connections_time() -> None:

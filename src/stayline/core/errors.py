@@ -10,10 +10,8 @@ themselves.
 """
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from stayline.supervision.report import DropReport
+from stayline.telemetry.reports import DropReport
 
 __all__ = [
     "BreakerOpen",
@@ -29,6 +27,7 @@ __all__ = [
     "NotAwaitable",
     "NotSerializable",
     "OperationTimeout",
+    "ReconnectFailed",
     "ReplayedFailure",
     "ResultNotReplayable",
     "SessionLeaseLost",
@@ -202,7 +201,7 @@ class SessionStale(StaylineError):
         report: What the supervisor observed when it declared the session stale.
     """
 
-    def __init__(self, message: str, *, report: "DropReport") -> None:
+    def __init__(self, message: str, *, report: DropReport) -> None:
         super().__init__(message)
         self.report = report
 
@@ -210,7 +209,7 @@ class SessionStale(StaylineError):
         return (_rebuild_session_stale, (str(self), self.report))
 
 
-def _rebuild_session_stale(message: str, report: "DropReport") -> SessionStale:
+def _rebuild_session_stale(message: str, report: DropReport) -> SessionStale:
     return SessionStale(message, report=report)
 
 
@@ -229,3 +228,32 @@ class SessionLeaseLost(StaylineError):
     reaper may already be cleaning the session up, so the body stops instead of carrying on.
     Raised only with ``on_lease_lost="cancel"`` (the default).
     """
+
+
+class ReconnectFailed(StaylineError):
+    """A ``ReconnectPolicy`` gave up: every attempt failed, or ``give_up_after`` ran out.
+
+    When ``give_up_after`` ran out, the cause (``__cause__``) is a ``DeadlineExceeded``;
+    otherwise it is the last attempt's error. A shorter deadline set by the caller is not
+    reported this way: it propagates as ``DeadlineExceeded``.
+
+    Attributes:
+        attempts: How many connection attempts were made.
+        last_error: The last attempt's error, or ``None`` if no attempt failed with one.
+    """
+
+    def __init__(
+        self, message: str, *, attempts: int, last_error: BaseException | None = None
+    ) -> None:
+        super().__init__(message)
+        self.attempts = attempts
+        self.last_error = last_error
+
+    def __reduce__(self) -> tuple[object, ...]:
+        return (_rebuild_reconnect_failed, (str(self), self.attempts, self.last_error))
+
+
+def _rebuild_reconnect_failed(
+    message: str, attempts: int, last_error: BaseException | None
+) -> ReconnectFailed:
+    return ReconnectFailed(message, attempts=attempts, last_error=last_error)

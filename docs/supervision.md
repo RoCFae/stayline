@@ -9,8 +9,9 @@ with two legs: the caller's audio stream and a speech model's stream.
   releases, and its session records are never finalized. Those are zombie sessions.
 
 `SessionSupervisor` handles both. A **watchdog** notices a leg that goes quiet for too long,
-and a **lease** shows other processes which worker owns each session, so a dead worker's
-sessions can be found and cleaned up.
+and a **lease** shows other processes which worker owns each session, so a **reaper** can find
+a dead worker's sessions and clean them up. A leg that goes quiet can be **recovered** without
+ending the session, and every drop comes with a **report** of what was observed.
 
 ```python
 import asyncio
@@ -62,8 +63,14 @@ every frame.
   are slow to send their first frame.
 - **The reported leg is the first limit to run out.** That is not necessarily the leg that
   went quiet first. A caller with a 10-second limit may have gone quiet before a model with a
-  2-second limit, but the model is reported. `DropReport.last_seen` keeps every leg's latest
-  activity, so you can see the order.
+  2-second limit, but the model is reported as `stale_leg`. `DropReport.first_silent_leg` says
+  which leg went quiet first (see [drop attribution](#drop-attribution)).
+- **Beat on what proves the session is alive.** The watchdog only sees what you beat on.
+  Transport-level heartbeats, such as WebSocket ping/pong or keep-alive frames, can keep coming
+  after the call itself has ended: the far end hung up, but the connection stays open. A
+  session beating only on those looks alive forever. Beat on media frames where you can, and
+  end the session yourself on a hangup event. A reaper does not catch this case either: it
+  only checks sessions whose lease expired, and a live worker keeps renewing its leases.
 - **Late beats are harmless.** After the session ends, `beat()` does nothing, so frames that
   race with the exit cannot crash your I/O handlers. While the session runs, a leg name it
   does not know raises `ValueError`, which catches typos.
@@ -102,12 +109,189 @@ asyncio.run(main())
 3. The body is cancelled, and `SessionStale` is raised with the `DropReport`.
 
 `SessionStale` is deliberately not a `TimeoutError`: retry policies retry timeouts by default,
-and blindly retrying a dead stream is rarely right. **Reconnecting is up to you.** Catch
-`SessionStale`, decide whether to reconnect, and start a new session. A reconnect policy is
-planned.
+and blindly retrying a dead stream is rarely right. Either catch `SessionStale` and decide
+whether to start a new session, or let the supervisor
+[recover the leg](#recovering-a-leg) without ending the session.
 
-A `DropReport` holds evidence, not a verdict. It records what was observed (each leg's latest
-activity and when the session was declared stale), not why the stream stopped.
+## Drop attribution
+
+A `DropReport` holds evidence, not a verdict. It records what was observed, never why the
+stream stopped:
+
+| Field | What it holds |
+|---|---|
+| `stale_leg` | the leg whose limit ran out first |
+| `last_seen` | each leg's latest activity (wall-clock seconds), or `None` if it never beat |
+| `detected_at` | when the session was declared stale, on the same clock |
+| `first_silent_leg` | the leg that went quiet first, or `None` if that cannot be told |
+| `close_codes` | close frames received, per leg, as `CloseInfo(code, reason, at)` |
+| `evidence` | the observations above as plain sentences, for logs and incident notes |
+
+`silent_for(leg)` returns how long a leg had been quiet when the session was declared stale.
+
+```python
+import asyncio
+
+from stayline.core import FakeClock, SessionStale
+from stayline.supervision import SessionSupervisor
+
+
+async def main() -> None:
+    clock = FakeClock()
+    supervisor = SessionSupervisor(clock=clock)  # no lease store: only the watchdog
+
+    async def handle_call() -> None:
+        async with supervisor.session("call-42", legs={"caller": 4.0, "model": 4.0}) as session:
+            session.beat("caller")
+            session.beat("model")
+            await clock.sleep(1.0)
+            session.beat("caller")  # the model has gone quiet; the caller still sends audio
+            await clock.sleep(1.0)
+            session.record_close("caller", code=1000, reason="caller hung up")
+            await clock.sleep(60)
+
+    task = asyncio.create_task(handle_call())
+    await clock.run_until_idle()
+    try:
+        await task
+    except SessionStale as error:
+        report = error.report
+        print(report.stale_leg, report.first_silent_leg)  # model model
+        print(report.close_codes["caller"].code)  # 1000
+        for line in report.evidence:
+            print(line)
+        # caller: last activity 3 s before detection
+        # model: last activity 4 s before detection
+        # caller: closed with code 1000 ('caller hung up') 2 s before detection
+        # model went quiet first, 1 s before caller
+
+
+asyncio.run(main())
+```
+
+- **Which leg went quiet first.** The leg with the oldest activity. A leg that never beat
+  counts as first. If the two oldest went quiet within `tie_window` seconds of each other
+  (default 0.5, set on `SessionSupervisor`), `first_silent_leg` is `None`: beats arrive in
+  batches and over networks, so a small gap proves nothing.
+- **Close frames.** Call `session.record_close(leg, code=..., reason=...)` when a leg sends a
+  close frame. It does not end the session and is not activity. Only the first close per leg
+  is kept, since later ones usually echo it.
+- **Evidence, not causes.** "model went quiet first" is an observation. The model's server
+  may have failed, or the network between you and it, or your own process may have stalled
+  reading it. The report gives you the facts to work that out, not the answer.
+
+## Recovering a leg
+
+Some legs can be reconnected without ending the session: a dropped speech model can be
+replaced while the caller stays on the line. Pass a recovery function per leg as `recover=`:
+
+```python
+import asyncio
+
+from stayline.core import FakeClock
+from stayline.retry import Constant
+from stayline.supervision import ReconnectPolicy, SessionSupervisor
+from stayline.telemetry import Event
+
+
+class ModelLink:
+    """The body reads the model's stream through this, so it can be swapped for a new one."""
+
+    def __init__(self) -> None:
+        self.connection = 1
+        self.alive = True
+
+
+async def main() -> None:
+    clock = FakeClock()
+    events: list[Event] = []
+    supervisor = SessionSupervisor(clock=clock, listener=events.append)
+    link = ModelLink()
+    reconnect = ReconnectPolicy(
+        max_attempts=5, backoff=Constant(0.5), give_up_after=10, clock=clock
+    )
+    attempts = 0
+
+    async def connect_model() -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise ConnectionRefusedError("model endpoint restarting")
+        link.connection += 1
+        link.alive = True
+
+    async def recover_model() -> None:
+        link.alive = False  # tear down the dead connection first
+        await reconnect.run(connect_model)
+
+    async def handle_call() -> None:
+        legs = {"caller": 2.0, "model": 2.0}
+        recover = {"model": recover_model}
+        async with supervisor.session("call-42", legs=legs, recover=recover) as session:
+            for second in range(10):
+                await clock.sleep(1.0)  # stands in for receiving frames
+                session.beat("caller")
+                if second == 2:
+                    link.alive = False  # the model's stream stops without a close frame
+                if link.alive:
+                    session.beat("model")
+
+    task = asyncio.create_task(handle_call())
+    await clock.run_until_idle()
+    await task
+    print(f"finished on model connection {link.connection}")  # finished on model connection 2
+    print([type(event).__name__ for event in events][1:-1])  # ['LegRecovering', 'LegRecovered']
+
+
+asyncio.run(main())
+```
+
+When a leg with a recovery function goes stale:
+
+1. Its countdown pauses and `LegRecovering` is emitted with the stale leg's `DropReport`.
+   `LegStale` is not emitted, because the session is not ending.
+2. The recovery function runs in its own task. The body keeps running and the other legs stay
+   watched.
+3. When it returns, `LegRecovered` is emitted and the leg's countdown restarts from then.
+4. If it raises, `LegRecoveryFailed` is emitted and the session ends as stale: `on_stale` runs
+   and `SessionStale` is raised, with the recovery's error as its cause.
+
+Each leg may be recovered `max_recoveries` times per session (default 3). The next time it
+goes stale, the session ends as stale. If the session ends while a recovery runs, for whatever
+reason, the recovery is cancelled. The event's `attempt` field is the leg's recovery number.
+
+**The recovery function must tear down the dead connection.** A body blocked reading a
+half-open socket only wakes up when that socket fails, so close it, then open the new one.
+The body must then use the new connection, which is easiest when it reads through a wrapper
+object, like `ModelLink` above, rather than holding the socket itself.
+
+## Reconnect policy
+
+`ReconnectPolicy` opens a connection again after it dropped. Use it in a recovery function,
+as above, or after catching `SessionStale`. It is a `Retry` tuned for reconnecting:
+
+```python
+from stayline.retry import Exponential
+from stayline.supervision import ReconnectPolicy
+
+reconnect = ReconnectPolicy(max_attempts=3, backoff=Exponential(0.3), give_up_after=20.0)
+# These are the defaults. In a recovery function: await reconnect.run(connect_model)
+```
+
+- **`retry_on` defaults to `OSError`,** which covers refused and reset connections, DNS and
+  TLS errors, and `TimeoutError`. That is broader than `Retry`'s default
+  (`TimeoutError` and `ConnectionError`), because reconnecting is about sockets. An error that
+  does not match, such as an authentication error, propagates at once.
+- **`max_attempts`** caps the attempts per reconnect, the first included. There is no retry
+  budget.
+- **`give_up_after`** is a time limit for the whole reconnect, attempts and waits included.
+  A shorter deadline already set by the caller still wins.
+
+`await reconnect.run(connect, *args)` returns what `connect` returns. When it gives up, it
+raises `ReconnectFailed`, with `attempts` and `last_error`. Its cause is the last connection
+error when the attempts ran out, or `DeadlineExceeded` when `give_up_after` did. If the
+caller's own deadline runs out first, `DeadlineExceeded` propagates instead. It reports the
+same events as `Retry`.
 
 ## Leases
 
@@ -162,59 +346,129 @@ Without a lease store, `SessionSupervisor()` runs only the watchdog.
 ## Dead workers and reapers
 
 A worker that dies stops renewing its leases, so they expire. Expired leases are **kept**, not
-deleted, so a reaper can find them. A reaper process is planned. Until it is available, the
-lease store has everything needed to write one:
+deleted, so a `Reaper` can find them. For each one, it asks your source of truth whether the
+session is still going, and cleans up if it is not:
 
 ```python
 import asyncio
-import uuid
 
 from stayline.core import FakeClock
-from stayline.supervision import MemoryLeaseStore
-
-
-async def reap(store: MemoryLeaseStore) -> list[str]:
-    cleaned = []
-    for record in await store.list_expired():
-        token = uuid.uuid4().hex
-        # Claim it first: of several reapers, exactly one gets each dead session.
-        if await store.claim_expired(record.session_id, token=token, claim_ttl=60) is None:
-            continue
-        # Clean up: free the slot, close record.metadata's vendor connections, finalize.
-        cleaned.append(f"{record.session_id} (owner {record.owner})")
-        await store.release(record.session_id, token=token)
-    return cleaned
+from stayline.supervision import (
+    DeadSession,
+    MemoryLeaseStore,
+    Reaper,
+    SessionRecord,
+    Verdict,
+)
 
 
 async def main() -> None:
-    clock = FakeClock()
+    clock = FakeClock()  # in production, leave clock out (real time)
     store = MemoryLeaseStore(clock=clock)
-    await store.acquire("call-42", token="t", owner="worker-1", ttl=15)
-    await clock.advance(15)  # worker-1 died: nobody renews the lease
-    print(await reap(store))  # ['call-42 (owner worker-1)']
+    slots = {"call-42", "call-43"}  # what the dead worker's calls hold
+
+    async def reconcile(record: SessionRecord) -> Verdict:
+        # Ask the source of truth, such as the telephony provider's API.
+        return "alive" if record.session_id == "call-43" else "dead"
+
+    async def cleanup(session: DeadSession) -> None:
+        # Free the slot, close session.metadata's vendor connections, finalize the record.
+        slots.discard(session.session_id)
+
+    reaper = Reaper(store, reconcile=reconcile, on_dead=cleanup, interval=5)
+    for call in ("call-42", "call-43"):
+        await store.acquire(call, token=f"t-{call}", owner="worker-1", ttl=15)
+
+    async with reaper:  # passes every 5 seconds, in the background
+        await clock.advance(20)  # worker-1 died at once: nobody renews its leases
+
+    print(slots)  # {'call-43'}: still going, with nobody supervising it
 
 
 asyncio.run(main())
 ```
 
-- **Claim before cleaning up.** `claim_expired` gives each dead session to exactly one
-  reaper. A claim has its own TTL: if the reaper crashes mid-cleanup, the claim expires and
-  another reaper can take over.
-- **Bring a live session back.** If your source of truth shows the session is still running,
-  call `extend(session_id, token=claim_token, ttl=...)` instead of cleaning up. The lease is
-  live again and the original owner can keep renewing it. A session whose owner really died
-  stays up without a supervisor, and its lease expires again.
-- **A claimed session cannot be taken.** While a reaper holds the claim, entering that session
-  raises `LeaseHeld`, so a new owner cannot start while its predecessor is being cleaned up.
+`reconcile(record)` answers `"dead"`, `"alive"` or `"unknown"`:
+
+- **`"dead"`:** `on_dead(DeadSession)` cleans up: free the slot, close the vendor
+  connections named in `metadata`, finalize the session's record. Then the lease is removed
+  and `SessionReaped` is emitted.
+- **`"alive"`:** the session is running with nobody supervising it, an **orphaned** session.
+  That is an operational alarm: the call is up, but nothing notices if it goes quiet, and
+  its slot is counted against a dead worker. The reaper extends the lease by `extend_ttl`
+  (default 15 s), so it does not ask again at once, emits `SessionOrphaned` with a running
+  count, and calls `on_orphaned(record)` if you passed one. Only `on_orphaned`, or a person,
+  resolves it, for example by ending the call or handing it to a live worker. If the owner
+  was only slow, it renews the extended lease and carries on.
+- **`"unknown"`:** the source of truth could not tell. The lease is handed back at once, so
+  the next pass asks again. An error, a time-out (`reconcile_timeout`, default 10 s) or any
+  other answer counts as `"unknown"` too. After `max_unknown` (default 5) of these in a row
+  for one session, `SessionUnresolved` is emitted once; the reaper keeps asking, and any
+  definite answer starts the count again.
+
+**`on_dead` must be safe to run twice.** Cleanup is at-least-once: if `on_dead` raises or runs
+past `on_dead_timeout` (default 30 s), `ReapFailed` is emitted and the session is retried once
+its claim expires (`claim_ttl`, default 60 s). The same happens if the reaper itself dies
+mid-cleanup. So freeing a slot that is already free, or closing a connection that is already
+closed, must not fail.
+
+The settings must satisfy `reconcile_timeout + on_dead_timeout < claim_ttl` (10 + 30 < 60 with
+the defaults), or the constructor raises `ValueError`. The claim is taken before `reconcile`
+runs, so it has to outlast both. Otherwise a slow `reconcile` could let the claim expire
+mid-cleanup, and a second reaper would run `on_dead` at the same time.
+
+### What a dead session tells you
+
+`DeadSession` carries the lease record's `session_id`, `owner`, `metadata`, `last_seen` and
+`started_at`, plus two pieces of attribution:
+
+- **`evidence_age`:** how old `last_seen` is, in seconds. The worker saved it at its last
+  renewal, so it can be up to `lease_ttl / 3` old when the worker died, and older by the time
+  the reaper looks. It is measured on the lease store's clock (the Redis server's, with
+  Redis), never by comparing clocks on different machines.
+- **`first_silent_leg`:** as in a [drop report](#drop-attribution), but with a wider tie
+  window: `tie_window` plus `lease_ttl / 3`. Activity after the last renewal was never saved,
+  so legs that look a few seconds apart may have stopped together, when the worker died.
+
+### Running reapers
+
+- **`await reaper.run_once()`** makes one pass and returns a `ReapSummary` with the session
+  IDs it `reaped`, found `orphaned`, left `unknown`, `failed` to clean up, or `skipped`
+  because another reaper got to them first.
+- **`await reaper.run()`** makes passes forever. A pass that fails, for example because the
+  store is unreachable, is logged on the `stayline` logger and the loop goes on.
+- **`async with reaper:`** runs that loop in the background until the block ends. Leaving
+  the block stops any pass in progress; its claims expire and another reaper takes over.
+
+The first pass runs at once. After that, each pass starts `interval` seconds (default 5) after
+the previous one finished, give or take `jitter` (default 0.1, so 10%), so passes never
+overlap. Pass a seeded `random.Random` as `rng=` for repeatable waits.
+
+**Run as many reapers as you like.** Each lease is claimed by exactly one of them, atomically,
+so two reapers never clean up the same session at the same time. The jitter keeps them from
+polling the store in lockstep, and reapers that restart together and pass at once do no harm.
+One pass handles up to `limit` sessions (default 100), `concurrency` at a time (default 1), so
+a host that dies with hundreds of sessions is cleaned up over a few passes, without flooding
+your source of truth.
 
 Two limits to keep in mind:
 
-- **Detection takes time.** A dead worker is noticed after up to `lease_ttl` plus the reaper's
-  polling interval: about 20 seconds with a 15-second TTL and a 5-second interval. A shorter
-  TTL notices sooner, but renews more often and gives a slow worker less slack.
-- **The evidence is a little old.** A dead worker's lease record holds the legs' activity as of
-  its last renewal, which can be up to `lease_ttl / 3` old. Take that into account when
-  reading `last_seen` to work out which leg went quiet first.
+- **Detection takes time.** A dead worker's sessions are found within `lease_ttl`, plus the
+  time a pass in progress takes to finish, plus `interval` (up to 10% more with the jitter):
+  about 20 seconds with the defaults and quick passes. A shorter TTL notices sooner, but
+  renews more often and gives a slow worker less slack.
+- **Only expired leases are checked.** A session whose call ended while its worker is alive
+  and renewing is the watchdog's job, not the reaper's (see the watchdog's notes on
+  transport-level heartbeats).
+
+### Using the lease store directly
+
+The reaper uses these operations, and you can too: `list_expired()` returns expired,
+unclaimed leases, the longest waiting first. `claim_expired(...)` claims one for cleanup;
+exactly one caller wins, and the claim has its own TTL. Then `release` removes the lease,
+`extend` makes it live again for its original owner, or `unclaim` hands it back for later.
+While a reaper holds the claim, entering that session raises `LeaseHeld`, so a new owner
+cannot start while its predecessor is being cleaned up.
 
 ## Lease stores
 
@@ -273,15 +527,18 @@ docker run --rm -p 6379:6379 redis:7
 ### Your own store
 
 A lease store implements the `LeaseStore` protocol: `acquire`, `get`, `renew`, `release`,
-`list_expired`, `claim_expired` and `extend`. Every change must be atomic and check the
+`list_expired`, `claim_expired`, `extend`, `unclaim` and `now`. Records carry `started_at` and
+`renewed_at` on the store's own clock, which `now()` reads, and the owner's `lease_ttl`. Every
+change must be atomic and check the
 caller's token. The documentation of `stayline.supervision.lease` has a table of which token
 may do what in each state. The stayline test suite runs the same contract tests against every
 built-in lease store, and they are a good starting point for a new one.
 
 ## Telemetry
 
-Pass `listener=` to receive events, and `name=` to tell supervisors apart (it is reported as
-`policy_name`). Every event carries `session_id` and `owner`.
+Pass `listener=` to receive events, and `name=` to tell supervisors and reapers apart (it is
+reported as `policy_name`). Every event carries `session_id` and `owner`. In a reaper's
+events, `owner` is the worker named in the lease record, usually the dead one.
 
 | Event | When |
 |---|---|
@@ -292,6 +549,18 @@ Pass `listener=` to receive events, and `name=` to tell supervisors apart (it is
 | `LeaseRenewFailed` | the store could not be reached; the renewal is retried |
 | `LeaseLost` | the lease was lost; `cause` is `"gone"` or `"unreachable"`, `action` is `"cancel"` or `"continue"` |
 | `LeaseTakenOver` | an expired lease was taken over; `previous_owner` names the dead owner |
+| `LegRecovering` | a leg went stale and its recovery function started; `leg`, `report` |
+| `LegRecovered` | the recovery function returned; `leg`, `duration` |
+| `LegRecoveryFailed` | the recovery function raised and the session is ending; `leg`, `error` |
+
+From a reaper:
+
+| Event | When |
+|---|---|
+| `SessionReaped` | a dead session was cleaned up and its lease removed; `first_silent_leg` |
+| `ReapFailed` | cleanup failed and will be retried; `error` |
+| `SessionOrphaned` | the session is alive with nobody supervising it; `count` |
+| `SessionUnresolved` | `reconcile` answered `"unknown"` `max_unknown` times in a row; `count` |
 
 ## Testing
 
@@ -305,3 +574,6 @@ instant, as in the examples above. Two tips:
   task is not enough: a cancelled session releases its lease on the way out. Wrap the store so
   that, once the worker is "killed", its `renew` and `release` calls do nothing, then cancel
   the task. Only the lease's expiry tells others that it died, as after a real crash.
+- **Reapers on the fake clock.** A reaper takes the store's clock. Call `run_once()` to test
+  one pass, or enter `async with reaper:` and `advance` the clock to let passes happen. Pass
+  `jitter=0` for passes exactly `interval` apart.

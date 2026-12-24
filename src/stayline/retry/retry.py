@@ -4,16 +4,10 @@ import math
 from collections.abc import Awaitable, Callable, Iterator
 from typing import Any, ParamSpec, TypeAlias, TypeVar
 
-from stayline.core._match import ErrorMatcher, matches
+from stayline.core._match import ErrorMatcher, is_retryable
 from stayline.core.clock import Clock, RealClock
 from stayline.core.deadline import current_deadline
-from stayline.core.errors import (
-    BreakerOpen,
-    BulkheadFull,
-    ClockMismatch,
-    DeadlineExceeded,
-    NotAwaitable,
-)
+from stayline.core.errors import ClockMismatch
 from stayline.core.pipeline import RunContext, run_attempt
 from stayline.retry.backoff import Backoff, Exponential
 from stayline.retry.budget import RetryBudget
@@ -26,15 +20,6 @@ T = TypeVar("T")
 
 RetryOn: TypeAlias = ErrorMatcher
 """Which errors to retry: an exception type, a tuple of them, or a predicate."""
-
-# Errors that are never retried, whatever ``retry_on`` says: they report the caller's budget, a
-# programming error or a protective policy's decision, not a transient failure.
-_NEVER_RETRY: tuple[type[BaseException], ...] = (
-    BreakerOpen,
-    BulkheadFull,
-    DeadlineExceeded,
-    NotAwaitable,
-)
 
 
 class _Default:
@@ -160,7 +145,7 @@ class Retry:
             try:
                 result = await run_attempt(call, attempt_ctx)
             except Exception as error:
-                if not self._is_retryable(error):
+                if not is_retryable(error, self.retry_on):
                     raise
                 delay = self._next_delay(attempt_ctx, delays, error, error)
                 if delay is None:
@@ -174,11 +159,6 @@ class Retry:
 
             await ctx.clock.sleep(delay)
             attempt += 1
-
-    def _is_retryable(self, error: Exception) -> bool:
-        if isinstance(error, _NEVER_RETRY):
-            return False
-        return matches(error, self.retry_on)
 
     def _next_delay(
         self,

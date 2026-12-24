@@ -8,23 +8,43 @@ from typing import TYPE_CHECKING
 
 from stayline.supervision.lease import AcquireResult, LeaseStore, SessionRecord
 from stayline.supervision.memory_lease import MemoryLeaseStore
-from stayline.supervision.report import DropReport
-from stayline.supervision.supervisor import OnStale, Session, SessionSupervisor
+from stayline.supervision.reaper import (
+    DeadSession,
+    OnDead,
+    OnOrphaned,
+    Reaper,
+    ReapSummary,
+    Reconcile,
+    Verdict,
+)
+from stayline.supervision.reconnect import ReconnectPolicy
+from stayline.supervision.supervisor import OnStale, Recover, Session, SessionSupervisor
 from stayline.supervision.watchdog import Watchdog
+from stayline.telemetry.reports import CloseInfo, DropReport
 
 if TYPE_CHECKING:
     from stayline.supervision.redis_lease import RedisLeaseStore
 
 __all__ = [
     "AcquireResult",
+    "CloseInfo",
+    "DeadSession",
     "DropReport",
     "LeaseStore",
     "MemoryLeaseStore",
+    "OnDead",
+    "OnOrphaned",
     "OnStale",
+    "ReapSummary",
+    "Reaper",
+    "Reconcile",
+    "ReconnectPolicy",
+    "Recover",
     "RedisLeaseStore",
     "Session",
     "SessionRecord",
     "SessionSupervisor",
+    "Verdict",
     "Watchdog",
 ]
 
