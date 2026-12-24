@@ -318,7 +318,7 @@ async def test_looping_reapers_free_a_killed_worker_s_slot_exactly_once(
             )
             for i, reaper_store in enumerate(stores)
         ]
-        async with reapers[0], reapers[1]:
+        async with asyncio.timeout(20), reapers[0], reapers[1]:  # fail rather than hang
             await asyncio.wait_for(reaped.wait(), timeout=5)
             took = asyncio.get_running_loop().time() - killed_at
             await asyncio.sleep(0.4)  # more passes by both reapers find nothing to do

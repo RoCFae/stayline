@@ -64,14 +64,14 @@ convention = "google"
 [tool.mypy]
 python_version = "3.11"
 strict = true
-files = ["src"]
+files = ["src", "sim"]
 # Name modules by their path (src/stayline/... is stayline...; tests/... is tests...), so test
 # folders without __init__.py can share file names such as conftest.py.
 explicit_package_bases = true
 mypy_path = ["src"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests", "src"]
+testpaths = ["tests", "src", "sim"]
 # Repo root on sys.path so tests can import the top-level `sim` package and shared test helpers
 # (for example `tests.idempotency.support`).
 pythonpath = ["."]

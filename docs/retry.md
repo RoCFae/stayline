@@ -142,6 +142,22 @@ no_budget = Retry(budget=None)
 
 A budget is meant to be used from one event loop, not from several threads.
 
+### Choosing a ratio
+
+The ratio is a trade-off between protecting the dependency and rescuing requests:
+
+- **Use a low ratio, such as the default `0.1`, when the dependency can be overloaded.** When
+  every call is failing for lack of capacity, retries add load and rescue no one.
+- **Use a high ratio, up to about `1.0`, when failures are independent per request** and the
+  dependency has capacity to spare, for example when one replica of several is slow. A retry then
+  has a good chance of succeeding, and a low ratio would refuse retries that would have worked.
+  Expect the load to grow: a ratio of `1.0` allows up to about twice the normal traffic.
+
+If you don't know which failure to expect, keep the default. The [simulator](simulator.md) shows
+both sides: with half the calls slow, the default budget gives a lower success rate than no
+stayline at all (S1), and with an overloaded vendor it sends about a third of the calls that
+naive retries send (S3).
+
 ## Order of checks
 
 After a failed attempt, retry decides in this order, and stops at the first "no":

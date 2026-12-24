@@ -12,8 +12,8 @@ behavior is deterministic in tests.
 > **Status: pre-alpha.** Timeouts, deadlines, retry, circuit breakers, bulkheads, fallback
 > chains, the policy pipeline, idempotency and session supervision (watchdog, leases with
 > memory and Redis stores, reaper, per-leg recovery, reconnect policy and drop attribution) are
-> available. A fault-injecting simulator is planned. The API may change before the first
-> release.
+> available. A fault-injecting [simulator](docs/simulator.md) covers the first failure scenarios;
+> more are planned. The API may change before the first release.
 
 ## Highlights
 
@@ -96,6 +96,7 @@ breaker opens and calls fail fast for 10 seconds; at most 50 calls run at once.
 - [Idempotency](docs/idempotency.md)
 - [Session supervision](docs/supervision.md)
 - [Testing with the fake clock](docs/testing.md)
+- [The simulator: failures, with and without stayline](docs/simulator.md)
 
 ## Development
 

@@ -90,7 +90,8 @@ async def run_with_limit(
         raise
     else:
         if fired:
-            # The call absorbed our cancellation and returned anyway; keep its result.
+            # The call absorbed our cancellation and returned anyway; keep its result, and take
+            # our request back so later timeouts in this task do not see a stale count.
             task.uncancel()
         return result
     finally:

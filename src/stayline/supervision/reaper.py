@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from types import TracebackType
 from typing import Any, Literal, TypeAlias, TypeVar
 
+from stayline.core._cancel import cancel_baseline, raise_if_cancel_lost
 from stayline.core._limit import run_with_limit
 from stayline.core.clock import Clock, RealClock
 from stayline.supervision.attribution import first_silent_leg
@@ -291,21 +292,24 @@ class Reaper:
         loop, self._loop = self._loop, None
         if loop is None:
             return
+        baseline = cancel_baseline()
         loop.cancel()
         try:
             await loop
         except asyncio.CancelledError:
-            current = asyncio.current_task()
-            if current is not None and current.cancelling():
-                raise  # the block itself is being cancelled from outside
+            # The loop's own cancellation ends here; one that arrived for this task meanwhile
+            # is from outside, and propagates.
+            raise_if_cancel_lost(baseline)
 
     async def run(self) -> None:
         """Make passes forever, waiting about ``interval`` seconds between them.
 
         A pass that raises is logged and the loop goes on. Cancel the task to stop it; a pass in
-        progress is cancelled with it.
+        progress is cancelled with it, even if a store client swallowed the cancellation.
         """
+        baseline = cancel_baseline()
         while True:
+            raise_if_cancel_lost(baseline)
             try:
                 await self.run_once()
             except Exception as error:
@@ -315,6 +319,7 @@ class Reaper:
                     self.interval,
                     exc_info=error,
                 )
+            raise_if_cancel_lost(baseline)
             await self.clock.sleep(self._next_wait())
 
     def _next_wait(self) -> float:
@@ -332,8 +337,10 @@ class Reaper:
             Exception: Whatever the store raises while listing expired leases. Errors while
                 handling one session are reported (``ReapFailed``) and do not stop the pass.
         """
+        baseline = cancel_baseline()
         self._forget_old_tallies()
         records = await self.store.list_expired(limit=self.limit)
+        raise_if_cancel_lost(baseline)  # a store client may have swallowed a cancellation
         gate = asyncio.Semaphore(self.concurrency)
 
         async def handle(record: SessionRecord) -> _Outcome:
@@ -358,13 +365,16 @@ class Reaper:
 
     async def _handle(self, listed: SessionRecord) -> _Outcome:
         token = uuid.uuid4().hex
+        baseline = cancel_baseline()
         try:
             record = await self.store.claim_expired(
                 listed.session_id, token=token, claim_ttl=self.claim_ttl
             )
+            raise_if_cancel_lost(baseline)
             if record is None:
                 return "skipped"
             verdict = await self._ask(record)
+            raise_if_cancel_lost(baseline)  # do not start a cleanup while being stopped
             if verdict == "dead":
                 return await self._reap(record, token)
             if verdict == "alive":

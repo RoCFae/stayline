@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from types import TracebackType
 from typing import Any, Literal, TypeAlias
 
+from stayline.core._cancel import cancel_baseline, raise_if_cancel_lost
 from stayline.core.clock import Clock, RealClock
 from stayline.core.errors import LeaseHeld, SessionLeaseLost, SessionStale
 from stayline.supervision.lease import LeaseStore
@@ -347,7 +348,9 @@ class Session:
     async def _heartbeat(self, store: LeaseStore) -> None:
         sup = self._sup
         last_renewed = sup.clock.monotonic()
+        baseline = cancel_baseline()
         while True:
+            raise_if_cancel_lost(baseline)
             await sup.clock.sleep(sup.lease_ttl / 3)
             try:
                 renewed = await store.renew(
@@ -357,6 +360,7 @@ class Session:
                     last_seen=self.watchdog.last_seen(),
                 )
             except Exception as error:
+                raise_if_cancel_lost(baseline)
                 _log.warning(
                     "could not renew the lease for session %r; will try again",
                     self.session_id,
@@ -369,6 +373,7 @@ class Session:
                     continue
                 self._lose("unreachable")
                 return
+            raise_if_cancel_lost(baseline)  # the store client may have swallowed it
             if not renewed:
                 self._lease_gone = True
                 self._lose("gone")
@@ -399,7 +404,9 @@ class Session:
     # --- staleness ----------------------------------------------------------------------------
 
     async def _watch(self) -> None:
+        baseline = cancel_baseline()
         while True:
+            raise_if_cancel_lost(baseline)
             report = await self.watchdog.wait_stale()
             leg = report.stale_leg
             if leg in self._recover and self._recoveries[leg] < self._max_recoveries:
@@ -420,12 +427,15 @@ class Session:
 
     async def _recover_leg(self, leg: str, attempt: int) -> None:
         started = self._sup.clock.monotonic()
+        baseline = cancel_baseline()
         try:
             await self._recover[leg]()
         except Exception as error:
+            raise_if_cancel_lost(baseline)  # the session is already ending
             self._emit(LegRecoveryFailed, attempt=attempt, leg=leg, error=error)
             await self._go_stale(self.watchdog.report(leg), cause=error)
             return
+        raise_if_cancel_lost(baseline)
         self._emit(
             LegRecovered, attempt=attempt, leg=leg, duration=self._sup.clock.monotonic() - started
         )
