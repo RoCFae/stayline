@@ -4,13 +4,14 @@ The checks leave a margin, so they hold for other seeds too.
 """
 
 from collections.abc import Mapping
+from dataclasses import replace
 
 import pytest
 
 from sim.cli import DEFAULT_SEED
 from sim.result import to_json
 from sim.runner import run_scenario
-from sim.scenarios import SCENARIOS
+from sim.scenarios import SCENARIOS, s9_reconcile, s10_flapping
 from sim.scenarios.s1_brownout import DEFAULT_BUDGET, TUNED_BUDGET
 from sim.scenarios.s5_worker_crash import (
     CRASH_AFTER,
@@ -21,6 +22,8 @@ from sim.scenarios.s5_worker_crash import (
 )
 from sim.scenarios.s6_silent_stream import MAX_CALL
 from sim.scenarios.s7_half_open_model import RECOVERY, WATCHDOG_ONLY
+from sim.scenarios.s9_reconcile import ASK, ASK_WRONG, ASSUME_DEAD
+from sim.scenarios.s10_flapping import PROBING, WITHOUT_PROBING
 from stayline.retry import RetryBudget
 from tests.sim.support import result
 
@@ -208,3 +211,127 @@ def test_s7_the_caller_hears_silence_until_the_new_connection_answers() -> None:
     recovery = result("S7").arm(RECOVERY).metrics
     assert 4 < recovery["silence_p50"] < 7
     assert recovery["silence_max"] < 9
+
+
+# --- S8: killed workers ---------------------------------------------------------------------
+
+
+def test_s8_without_a_lease_dead_workers_keep_their_slots_and_callers_are_refused() -> None:
+    before, _ = metrics("S8")
+    assert before["killed_sessions"] > 30
+    assert before["slots_reclaimed"] == 0
+    assert before["zombie_seconds"] > 5000
+    assert before["refused_calls"] > 0
+
+
+def test_s8_the_reaper_frees_every_dead_worker_s_slots() -> None:
+    before, after = metrics("S8")
+    assert after["killed_sessions"] >= before["killed_sessions"]
+    assert after["slots_reclaimed"] == after["killed_sessions"]
+    assert after["zombie_seconds"] < 0.2 * before["zombie_seconds"]
+    assert after["refused_calls"] == 0
+
+
+def test_s8_freeing_a_slot_takes_the_lease_ttl_and_a_reaper_pass() -> None:
+    # 10 s is the least a lease can have left; a call found alive is checked again 15 s later.
+    _, after = metrics("S8")
+    assert 10 < after["freed_p50"] < 25
+    assert after["freed_max"] < 45
+    assert after["found_alive"] > 0
+
+
+def test_s8_each_live_call_costs_a_renewal_every_five_seconds() -> None:
+    _, after = metrics("S8")
+    assert 10 < after["renewals_per_call_minute"] <= 12  # calls rarely end just after a renewal
+
+
+def test_s8_the_reaper_touches_only_calls_whose_worker_died() -> None:
+    counters = result("S8").arm("after").counters
+    assert counters["event.SessionReaped"] == counters["killed_sessions"]
+    assert counters["ok"] == counters["requests"] - counters["killed_sessions"]
+
+
+# --- S9: asking the provider ----------------------------------------------------------------
+
+
+def test_s9_assuming_that_calls_are_over_ends_live_ones() -> None:
+    assumed = result("S9").arm(ASSUME_DEAD).metrics
+    assert assumed["killed_sessions"] > 25
+    assert assumed["wrongly_ended"] > 10
+
+
+def test_s9_asking_ends_no_live_call_and_still_frees_every_slot() -> None:
+    assumed = result("S9").arm(ASSUME_DEAD).metrics
+    asked = result("S9").arm(ASK).metrics
+    assert asked["killed_sessions"] == assumed["killed_sessions"]
+    assert asked["unanswered"] > 0  # the provider was down for some of the checks
+    assert asked["wrongly_ended"] == 0
+    assert asked["stale_freed"] == asked["killed_sessions"]
+    # The price: slots stay taken for longer after the call has ended.
+    assert asked["stale_p50"] > assumed["stale_p50"]
+    assert asked["stale_max"] < 120
+
+
+def test_s9_a_wrong_dead_answer_is_not_noticed() -> None:
+    assumed = result("S9").arm(ASSUME_DEAD).metrics
+    wrong = result("S9").arm(ASK_WRONG).metrics
+    assert 0 < wrong["wrongly_ended"] < 0.6 * assumed["wrongly_ended"]
+
+
+def test_s9_no_call_is_cleaned_up_twice() -> None:
+    assert [arm.metrics["cleaned_twice"] for arm in result("S9").arms] == [0, 0, 0]
+
+
+def test_s9_an_outage_longer_than_the_threshold_raises_the_alarm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # S9's own outage is as long as the reaper's unresolved_after, so it may or may not alarm.
+    monkeypatch.setattr(s9_reconcile, "OUTAGE", (125.0, 245.0))
+    asking = replace(s9_reconcile.S9, arms=(s9_reconcile.S9.arms[1],))
+    found = run_scenario(asking, seed=DEFAULT_SEED).arm(ASK).metrics
+    assert found["wrongly_ended"] == 0
+    assert 0 < found["alarms"] <= found["killed_sessions"]
+
+
+# --- S10: flapping vendor -------------------------------------------------------------------
+
+
+def test_s10_both_breakers_open_by_the_same_rule() -> None:
+    # Up to the first trip nothing differs, so what follows comes from the trial calls alone.
+    naive, probing = (arm.metrics for arm in result("S10").arms)
+    assert 0 < naive["first_trip_after"] < 40
+    assert naive["first_trip_after"] == probing["first_trip_after"]
+
+
+def test_s10_with_probing_the_breaker_trips_once_per_outage() -> None:
+    naive = result("S10").arm(WITHOUT_PROBING).metrics
+    probing = result("S10").arm(PROBING).metrics
+    assert probing["trips"] == probing["outages"] == 4
+    assert naive["trips"] >= 2 * naive["outages"]
+
+
+def test_s10_with_probing_the_breaker_never_closes_on_a_vendor_that_is_down() -> None:
+    naive = result("S10").arm(WITHOUT_PROBING).metrics
+    probing = result("S10").arm(PROBING).metrics
+    assert probing["closed_while_down"] == 0
+    assert naive["closed_while_down"] >= 4
+    assert probing["refused_calls"] < naive["refused_calls"]
+
+
+def test_s10_probing_is_about_steadiness_not_about_more_answers() -> None:
+    naive = result("S10").arm(WITHOUT_PROBING).metrics
+    probing = result("S10").arm(PROBING).metrics
+    assert probing["success_rate"] == pytest.approx(naive["success_rate"], abs=0.05)
+    assert probing["state_changes"] > naive["trips"]  # half-open adds changes of its own
+
+
+def test_s10_when_the_vendor_is_only_back_briefly_probing_costs_answers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The price: a breaker that is still open, or still trying, misses short healthy spells.
+    monkeypatch.setattr(s10_flapping, "FAILING", 25.0)
+    monkeypatch.setattr(s10_flapping, "HEALTHY", 5.0)
+    found = run_scenario(s10_flapping.S10, seed=DEFAULT_SEED)
+    naive, probing = (arm.metrics for arm in found.arms)
+    assert probing["success_rate"] < naive["success_rate"] - 0.03
+    assert probing["refused_calls"] < 0.6 * naive["refused_calls"]

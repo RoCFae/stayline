@@ -402,9 +402,13 @@ asyncio.run(main())
   was only slow, it renews the extended lease and carries on.
 - **`"unknown"`:** the source of truth could not tell. The lease is handed back at once, so
   the next pass asks again. An error, a time-out (`reconcile_timeout`, default 10 s) or any
-  other answer counts as `"unknown"` too. After `max_unknown` (default 5) of these in a row
-  for one session, `SessionUnresolved` is emitted once; the reaper keeps asking, and any
-  definite answer starts the count again.
+  other answer counts as `"unknown"` too. A session that stays unanswered raises
+  [an alarm](#when-the-source-of-truth-does-not-answer), and the reaper keeps asking.
+
+**Return `"unknown"` unless you are sure.** The reaper cannot check the answer, and a wrong
+`"dead"` cleans up a session that is still going. A session missing from a list, an error or an
+empty response does not prove that it ended. The
+[simulator](simulator.md#s9-asking-whether-a-call-is-over) shows what a wrong answer costs.
 
 **`on_dead` must be safe to run twice.** Cleanup is at-least-once: if `on_dead` raises or runs
 past `on_dead_timeout` (default 30 s), `ReapFailed` is emitted and the session is retried once
@@ -416,6 +420,33 @@ The settings must satisfy `reconcile_timeout + on_dead_timeout < claim_ttl` (10 
 the defaults), or the constructor raises `ValueError`. The claim is taken before `reconcile`
 runs, so it has to outlast both. Otherwise a slow `reconcile` could let the claim expire
 mid-cleanup, and a second reaper would run `on_dead` at the same time.
+
+### When the source of truth does not answer
+
+`SessionUnresolved` is the alarm for a session the reaper cannot get an answer about. It is
+emitted when either limit is reached, and its `limit` field says which one:
+
+- **`"count"`:** `max_unknown` (default 5) `"unknown"` answers in a row.
+- **`"age"`:** `unresolved_after` seconds (default 60) since the first of those answers. Checks
+  that hang are slow to add up, so for them this limit comes first. `None` turns it off.
+
+Each session raises the alarm once. A definite answer, `"dead"` or `"alive"`, clears its record,
+and only a new series of unknown answers can raise it again.
+
+- **It can be a little late.** The reaper looks at the age when a pass starts and before each
+  session's turn, including sessions that are still waiting to be checked again. So the alarm can
+  be late by one check and its cleanup, or by `interval`.
+- **Each reaper knows only its own answers.** No alarm is raised for a session that another reaper
+  has cleaned up. But if another reaper found it alive since this one's last check, this one may
+  still raise the alarm.
+- **Do slow work in a task.** The alarm goes to the `listener`, which is an ordinary function and
+  runs on the event loop. To page someone, start a task from it, or put the event on a queue.
+
+**This alarm detects a source of truth that cannot be reached, not one that is wrong.** It fires
+only while `reconcile` gives no definite answer. If the provider wrongly says "dead", the reaper
+believes it, cleans up and clears the record, and no alarm is raised. So let `reconcile` raise or
+return `"unknown"` when the provider fails. Turning an error into `"dead"` or `"alive"` also
+hides the outage from this alarm.
 
 ### What a dead session tells you
 
@@ -449,14 +480,16 @@ so two reapers never clean up the same session at the same time. The jitter keep
 polling the store in lockstep, and reapers that restart together and pass at once do no harm.
 One pass handles up to `limit` sessions (default 100), `concurrency` at a time (default 1), so
 a host that dies with hundreds of sessions is cleaned up over a few passes, without flooding
-your source of truth.
+your source of truth. If your source of truth can hang, raise `concurrency` or lower
+`reconcile_timeout`: with one check at a time, each one that hangs holds up the rest of the pass.
 
 Two limits to keep in mind:
 
 - **Detection takes time.** A dead worker's sessions are found within `lease_ttl`, plus the
   time a pass in progress takes to finish, plus `interval` (up to 10% more with the jitter):
   about 20 seconds with the defaults and quick passes. A shorter TTL notices sooner, but
-  renews more often and gives a slow worker less slack.
+  renews more often and gives a slow worker less slack. The
+  [simulator](simulator.md#s8-killed-workers) shows both sides.
 - **Only expired leases are checked.** A session whose call ended while its worker is alive
   and renewing is the watchdog's job, not the reaper's (see the watchdog's notes on
   transport-level heartbeats).
@@ -560,7 +593,7 @@ From a reaper:
 | `SessionReaped` | a dead session was cleaned up and its lease removed; `first_silent_leg` |
 | `ReapFailed` | cleanup failed and will be retried; `error` |
 | `SessionOrphaned` | the session is alive with nobody supervising it; `count` |
-| `SessionUnresolved` | `reconcile` answered `"unknown"` `max_unknown` times in a row; `count` |
+| `SessionUnresolved` | `reconcile` gave no definite answer `max_unknown` times in a row, or for `unresolved_after` seconds; `count`, `limit` |
 
 ## Testing
 

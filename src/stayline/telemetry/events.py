@@ -513,13 +513,20 @@ class SessionOrphaned(SessionEvent):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SessionUnresolved(SessionEvent):
-    """A reaper could not tell whether a dead worker's session is still alive, many times in a row.
+    """A reaper has gone too long without learning whether a dead worker's session is still alive.
 
     Emitted once, when ``reconcile`` has answered ``"unknown"`` (or failed) ``max_unknown`` times
-    in a row. The reaper keeps checking; a definite answer starts the count again.
+    in a row, or when ``unresolved_after`` seconds have passed since the first of those answers,
+    whichever comes first. The reaper keeps checking; a definite answer starts both again.
+
+    It means that the source of truth cannot be reached or cannot tell. It says nothing about
+    answers that are wrong.
 
     Attributes:
-        count: The number of ``"unknown"`` answers in a row.
+        count: The number of ``"unknown"`` answers in a row so far.
+        limit: Which limit was reached: ``"count"`` (``max_unknown``) or ``"age"``
+            (``unresolved_after``).
     """
 
     count: int
+    limit: Literal["count", "age"]

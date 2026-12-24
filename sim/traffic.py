@@ -8,7 +8,7 @@ from sim.faults import Brownout
 from sim.load import open_loop
 from sim.scenario import Context
 from sim.vendor import FakeVendor
-from stayline.core import FallbackExhausted, deadline
+from stayline.core import BreakerOpen, FallbackExhausted, deadline
 from stayline.timeout import Timeout
 
 __all__ = ["Call", "serve", "serve_through_brownout"]
@@ -45,7 +45,7 @@ async def serve(
         try:
             async with deadline(patience, clock=clock):
                 await patient.run(call)
-        except (TimeoutError, ConnectionError, FallbackExhausted):
+        except (TimeoutError, ConnectionError, BreakerOpen, FallbackExhausted):
             recorder.count("failed")
         else:
             recorder.count("ok")

@@ -221,7 +221,8 @@ sentence leaves out.
 - **A crash after the side effect repeats it.** If a worker charges the card and then dies
   before the result is stored, the store never learns that the operation finished. The lock
   expires after `lock_ttl` and a retry charges the card again. No store can close this gap,
-  because the side effect and the record are written to different systems.
+  because the side effect and the record are written to different systems. The
+  [simulator](simulator.md#s5-a-worker-crash-in-the-middle-of-an-operation) shows it happening.
 - **A long pause can let two calls run at once.** If a worker stalls for longer than `lock_ttl`
   (a long garbage-collection pause, a network partition), its heartbeat stops, its lock
   expires, and another call can take the key while the first one is still running. There are

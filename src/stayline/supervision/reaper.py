@@ -8,7 +8,8 @@ source of truth, such as the telephony provider's API) whether the session is st
   and the lease is removed.
 - ``"alive"``: the session runs with nobody supervising it. That is an operational alarm: the
   reaper extends the lease, so it does not check again at once, and calls ``on_orphaned``.
-- ``"unknown"``: the claim is dropped, so the next pass checks again.
+- ``"unknown"``: the claim is dropped, so the next pass checks again. A session that stays
+  unanswered for too many checks or for too long raises one alarm, ``SessionUnresolved``.
 
 Cleanup is at-least-once: if ``on_dead`` fails or the reaper dies mid-cleanup, the claim
 expires and another pass runs ``on_dead`` again. ``on_dead`` must be safe to run twice.
@@ -19,7 +20,7 @@ import logging
 import math
 import random
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import TracebackType
 from typing import Any, Literal, TypeAlias, TypeVar
@@ -118,9 +119,17 @@ _Outcome: TypeAlias = Literal["reaped", "orphaned", "unknown", "failed", "skippe
 class _Tally:
     """What this reaper remembers about one session between passes."""
 
+    record: SessionRecord
     unknown: int = 0
+    unknown_since: float = 0.0  # when the first of the ``unknown`` answers in a row came
+    unresolved: bool = False  # whether this streak has raised its alarm
     orphaned: int = 0
     touched: float = 0.0
+
+    def answered(self) -> None:
+        """End the streak of unknown answers: the source of truth gave a definite one."""
+        self.unknown = 0
+        self.unresolved = False
 
 
 class Reaper:
@@ -177,7 +186,12 @@ class Reaper:
             ``"unknown"``.
         extend_ttl: Seconds an orphaned session's lease is extended by.
         max_unknown: After this many ``"unknown"`` answers in a row for one session,
-            ``SessionUnresolved`` is emitted (once per streak).
+            ``SessionUnresolved`` is emitted, unless ``unresolved_after`` came first. A streak
+            raises one alarm.
+        unresolved_after: ``SessionUnresolved`` is also emitted once this many seconds have
+            passed since the first ``"unknown"`` answer in a row, however few checks that was.
+            It is looked at when a pass starts and before each session's turn, so it can be
+            late by one session's check and cleanup, or by ``interval``. ``None`` turns it off.
         concurrency: How many sessions one pass handles at the same time.
         limit: The most expired leases one pass takes on.
         tie_window: Base window for telling which leg went quiet first; see
@@ -209,6 +223,7 @@ class Reaper:
         reconcile_timeout: float = 10.0,
         extend_ttl: float = 15.0,
         max_unknown: int = 5,
+        unresolved_after: float | None = 60.0,
         concurrency: int = 1,
         limit: int = 100,
         tie_window: float = 0.5,
@@ -222,7 +237,10 @@ class Reaper:
             ("on_dead_timeout", on_dead_timeout),
             ("reconcile_timeout", reconcile_timeout),
             ("extend_ttl", extend_ttl),
+            ("unresolved_after", unresolved_after),
         ):
+            if value is None:  # only unresolved_after may be
+                continue
             if not (math.isfinite(value) and value > 0):
                 raise ValueError(f"{label} must be a positive finite number, got {value!r}")
         if not 0 <= jitter < 1:
@@ -256,6 +274,7 @@ class Reaper:
         self.reconcile_timeout = reconcile_timeout
         self.extend_ttl = extend_ttl
         self.max_unknown = max_unknown
+        self.unresolved_after = unresolved_after
         self.concurrency = concurrency
         self.limit = limit
         self.tie_window = tie_window
@@ -341,14 +360,17 @@ class Reaper:
         self._forget_old_tallies()
         records = await self.store.list_expired(limit=self.limit)
         raise_if_cancel_lost(baseline)  # a store client may have swallowed a cancellation
+        self._report_overdue(records)
         gate = asyncio.Semaphore(self.concurrency)
 
         async def handle(record: SessionRecord) -> _Outcome:
             async with gate:
+                await self._check_overdue()
                 return await self._handle(record)
 
         async with asyncio.TaskGroup() as group:
             tasks = [(r.session_id, group.create_task(handle(r))) for r in records]
+        self._keep_tallies(records)
 
         def ids(outcome: _Outcome) -> tuple[str, ...]:
             return tuple(session_id for session_id, task in tasks if task.result() == outcome)
@@ -411,7 +433,7 @@ class Reaper:
         return verdict
 
     async def _reap(self, record: SessionRecord, token: str) -> _Outcome:
-        self._tally(record).unknown = 0
+        self._tally(record).answered()
         dead = DeadSession(
             session_id=record.session_id,
             owner=record.owner,
@@ -441,7 +463,7 @@ class Reaper:
 
     async def _orphaned(self, record: SessionRecord, token: str) -> _Outcome:
         tally = self._tally(record)
-        tally.unknown = 0
+        tally.answered()
         if not await self.store.extend(record.session_id, token=token, ttl=self.extend_ttl):
             _log.warning(
                 "reaper %r lost its claim on orphaned session %r before extending it",
@@ -466,6 +488,8 @@ class Reaper:
 
     async def _unknown(self, record: SessionRecord, token: str) -> _Outcome:
         tally = self._tally(record)
+        if tally.unknown == 0:
+            tally.unknown_since = self.clock.monotonic()
         tally.unknown += 1
         if not await self.store.unclaim(record.session_id, token=token):
             _log.warning(
@@ -473,9 +497,57 @@ class Reaper:
                 self.name,
                 record.session_id,
             )
-        if tally.unknown == self.max_unknown:
-            self._emit(SessionUnresolved, record, count=tally.unknown)
+        if tally.unknown >= self.max_unknown:
+            self._unresolved(tally, "count")
+        elif self._is_overdue(tally):
+            self._unresolved(tally, "age")
         return "unknown"
+
+    # --- sessions without an answer for too long ------------------------------------------------
+
+    def _is_overdue(self, tally: _Tally) -> bool:
+        return (
+            self.unresolved_after is not None
+            and tally.unknown > 0
+            and not tally.unresolved
+            and self.clock.monotonic() - tally.unknown_since >= self.unresolved_after
+        )
+
+    async def _check_overdue(self) -> None:
+        """Raise the alarm for overdue sessions in the middle of a pass.
+
+        A pass over many sessions takes minutes when every check hangs, so the start of the next
+        one would be far too late.
+        """
+        if not any(self._is_overdue(tally) for tally in self._tallies.values()):
+            return
+        baseline = cancel_baseline()
+        try:
+            waiting = await self.store.list_expired(limit=self.limit)
+        except Exception as error:
+            _log.warning(
+                "reaper %r could not look for unresolved sessions", self.name, exc_info=error
+            )
+            return
+        raise_if_cancel_lost(baseline)
+        self._report_overdue(waiting)
+
+    def _report_overdue(self, waiting: Sequence[SessionRecord]) -> None:
+        """Raise the alarm for each overdue session among those ``waiting`` in the store.
+
+        One that is no longer waiting may have been resolved by another reaper, or is being
+        checked right now, so it raises no alarm yet.
+        """
+        for record in waiting:
+            tally = self._tallies.get(record.session_id)
+            if tally is not None and self._is_overdue(tally):
+                self._unresolved(tally, "age")
+
+    def _unresolved(self, tally: _Tally, limit: Literal["count", "age"]) -> None:
+        if tally.unresolved:
+            return
+        tally.unresolved = True
+        self._emit(SessionUnresolved, tally.record, count=tally.unknown, limit=limit)
 
     # --- helpers --------------------------------------------------------------------------------
 
@@ -483,9 +555,20 @@ class Reaper:
         return await run_with_limit(call, attempt_limit=seconds, clock=self.clock)
 
     def _tally(self, record: SessionRecord) -> _Tally:
-        tally = self._tallies.setdefault(record.session_id, _Tally())
+        tally = self._tallies.setdefault(record.session_id, _Tally(record))
+        tally.record = record
         tally.touched = self.clock.monotonic()
         return tally
+
+    def _keep_tallies(self, records: Sequence[SessionRecord]) -> None:
+        """Count the sessions of the pass that just ended as seen now.
+
+        A pass can take longer than the reaper remembers a session. Without this, it would
+        forget what it learned at the start of its own pass.
+        """
+        for record in records:
+            if record.session_id in self._tallies:
+                self._tallies[record.session_id].touched = self.clock.monotonic()
 
     def _forget_old_tallies(self) -> None:
         """Drop counts for sessions not seen for a while, so memory does not grow without end.
