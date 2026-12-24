@@ -410,9 +410,12 @@ asyncio.run(main())
 past `on_dead_timeout` (default 30 s), `ReapFailed` is emitted and the session is retried once
 its claim expires (`claim_ttl`, default 60 s). The same happens if the reaper itself dies
 mid-cleanup. So freeing a slot that is already free, or closing a connection that is already
-closed, must not fail. `reconcile_timeout` plus `on_dead_timeout` must be less than
-`claim_ttl`, so a claim never runs out while a reaper still works on it; otherwise the
-constructor raises `ValueError`.
+closed, must not fail.
+
+The settings must satisfy `reconcile_timeout + on_dead_timeout < claim_ttl` (10 + 30 < 60 with
+the defaults), or the constructor raises `ValueError`. The claim is taken before `reconcile`
+runs, so it has to outlast both. Otherwise a slow `reconcile` could let the claim expire
+mid-cleanup, and a second reaper would run `on_dead` at the same time.
 
 ### What a dead session tells you
 

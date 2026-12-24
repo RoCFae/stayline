@@ -87,9 +87,12 @@ class LeaseStore(Protocol):
     """
 
     async def now(self) -> float:
-        """Return the store's current time, in seconds since the epoch, on the store's clock.
+        """Return the store's own time, in seconds since the epoch.
 
-        The clock that sets a record's ``started_at`` and ``renewed_at``.
+        A server-backed store returns the server's time (the Redis server's ``TIME``); the
+        memory store returns its clock's ``now()``, which is the fake clock in tests. This is
+        the clock that sets a record's ``started_at`` and ``renewed_at``, so a reaper can tell
+        how old a record's evidence is without reading any worker's clock.
         """
         ...
 
