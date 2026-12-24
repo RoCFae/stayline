@@ -25,6 +25,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any, Literal, ParamSpec, TypeAlias, TypeVar
 
+from stayline.core._cancel import cancel_baseline, raise_if_cancel_lost
 from stayline.core._limit import ensure_awaitable
 from stayline.core.clock import Clock, RealClock
 from stayline.core.deadline import current_deadline
@@ -360,11 +361,14 @@ class _Call:
     async def _heartbeat(self, task: "asyncio.Task[Any]") -> None:
         s = self.s
         last_renewed = s.clock.monotonic()
+        baseline = cancel_baseline()
         while True:
+            raise_if_cancel_lost(baseline)
             await s.clock.sleep(s.lock_ttl / 3)
             try:
                 renewed = await s.store.renew(self.key, token=self.token, lock_ttl=s.lock_ttl)
             except Exception as error:
+                raise_if_cancel_lost(baseline)
                 _log.warning(
                     "could not renew the idempotency lock for key %r; will try again",
                     self.key,
@@ -376,6 +380,7 @@ class _Call:
                 if s.clock.monotonic() - last_renewed < s.lock_ttl - _TIME_EPSILON:
                     continue
             else:
+                raise_if_cancel_lost(baseline)  # the store client may have swallowed it
                 if renewed:
                     last_renewed = s.clock.monotonic()
                     self._emit(LockRenewed, key=self.key)

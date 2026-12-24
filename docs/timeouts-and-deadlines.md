@@ -47,9 +47,28 @@ Things to know:
 - **Outside cancellation is never turned into a timeout.** If something else cancels the task
   (shutdown, a caller giving up), `CancelledError` propagates unchanged, even if the timeout
   fired at the same moment.
+- **A call that ignores the timeout keeps its result.** The timeout cancels the call. If the
+  call catches that `CancelledError` and returns anyway, its result is returned and
+  `OperationTimeout` is not raised, as with `asyncio.timeout`. A supervised session treats a
+  body that does this the same way: it ends as `completed`, without `SessionStale`.
 - **The guarded call must be async.** A sync function raises `NotAwaitable` (a `TypeError`).
   It has already run once by then, so wrap blocking code in `asyncio.to_thread` up front.
 - **`Timeout(math.inf)`** sets no limit of its own, so only the deadline applies.
+
+### Lost cancellations on Python 3.11
+
+Before Python 3.12, `asyncio.wait_for` can drop a cancellation that arrives just as the call it
+wraps finishes: it returns the result, and the task carries on as if nobody had cancelled it.
+Client libraries that use `wait_for` inherit this. redis-py 8, for example, uses it for every
+command it sends, because it sets a socket timeout by default.
+
+- **stayline's own background loops are protected.** The reaper's loop, the supervisor's lease
+  heartbeat and the idempotency heartbeat notice a cancellation that a store client dropped,
+  and stop anyway.
+- **Code you await directly is not.** If your task is cancelled while it awaits such a client,
+  the cancellation can still be lost, inside a stayline policy or outside one. For the same
+  reason, a timeout that fires at that exact moment returns the call's result. Python 3.12 and
+  later do not have this problem.
 
 ## Deadline
 

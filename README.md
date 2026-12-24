@@ -12,8 +12,8 @@ behavior is deterministic in tests.
 > **Status: pre-alpha.** Timeouts, deadlines, retry, circuit breakers, bulkheads, fallback
 > chains, the policy pipeline, idempotency and session supervision (watchdog, leases with
 > memory and Redis stores, reaper, per-leg recovery, reconnect policy and drop attribution) are
-> available. A fault-injecting simulator is planned. The API may change before the first
-> release.
+> available, with a [simulator](docs/simulator.md) that puts them through ten failure scenarios.
+> The API may change before the first release.
 
 ## Highlights
 
@@ -85,6 +85,29 @@ Timeouts and connection errors are retried up to three calls in total, with jitt
 exponential backoff, while the retry budget allows it. If half of the recent calls fail, the
 breaker opens and calls fail fast for 10 seconds; at most 50 calls run at once.
 
+## What it does under failure
+
+The repository includes a fault-injecting simulator. It runs the same seeded traffic through a
+failure with and without a policy, in virtual time. These are its results, with what each one costs
+or depends on:
+
+| Failure | Baseline | With stayline | The catch |
+|---|---|---|---|
+| **S1** Half a vendor's calls 10x slower | 88.1% succeed | 98.0% with a tuned retry budget | 1.90x the calls to the vendor; with the default budget only 79.5% succeed |
+| **S2** Main vendor down for 60 s | 50.1% succeed | 100.0% with a fallback chain | needs a second vendor that stays up |
+| **S3** Overloaded vendor, clients retrying | 3.10 calls per request | 1.13 calls per request | saves load, not requests: 64.3% succeed without it, 64.2% with it |
+| **S4** One webhook in five delivered twice | 225 duplicate effects | 0 duplicate effects | the sender must reuse the event's ID |
+| **S5** Worker dies mid-operation, 64 times | not compared | 0 duplicates if it dies before the effect, 64 if after | only the downstream system can prevent the second kind |
+| **S6** Streams stop without a close frame | noticed after 540.1 s | noticed after 4.6 s | the limit must be longer than a healthy pause |
+| **S7** Model connection half-open mid-call | 64.9% of calls completed, with the watchdog alone | 97.3% with recovery | the caller waits 6.0 s in silence |
+| **S8** Workers killed while holding call slots | 8340 zombie-seconds in 6 minutes | 850 zombie-seconds | the calls are still lost; only their slots come back |
+| **S9** Callers still on the line after their worker died | 29 live calls ended by assuming they are over | 0 ended when the reaper asks the provider | 5 ended if 5% of the provider's checks wrongly say "over"; slots freed 23.8 s after the call |
+| **S10** Vendor failing for 40 s, back for 20 s, 4 times | 12 breaker trips when it closes without checking | 4 trips with trial calls, one per outage | hardly more answers: 37.8% succeed without trial calls, 38.9% with them |
+
+They are models, not benchmarks, and many of the numbers follow from the chosen settings. [The
+simulator](docs/simulator.md) explains each one. Run them yourself from a clone with
+`uv run python -m sim`.
+
 ## Documentation
 
 - [Timeouts and deadlines](docs/timeouts-and-deadlines.md)
@@ -96,6 +119,7 @@ breaker opens and calls fail fast for 10 seconds; at most 50 calls run at once.
 - [Idempotency](docs/idempotency.md)
 - [Session supervision](docs/supervision.md)
 - [Testing with the fake clock](docs/testing.md)
+- [The simulator: failures, with and without stayline](docs/simulator.md)
 
 ## Development
 

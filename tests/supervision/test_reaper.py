@@ -351,6 +351,7 @@ async def test_unresolved_is_reported_once_per_streak(env: Env) -> None:
         await env.run(reaper)
     [event] = env.of(SessionUnresolved)
     assert (event.session_id, event.owner, event.count) == ("call-1", "w1", 3)
+    assert event.limit == "count"
 
 
 async def test_a_definite_answer_starts_the_unknown_count_again(env: Env) -> None:
@@ -369,6 +370,156 @@ async def test_a_definite_answer_starts_the_unknown_count_again(env: Env) -> Non
     assert env.of(SessionUnresolved) == []  # only 2 in a row since the "alive"
     await env.run(reaper)
     assert [event.count for event in env.of(SessionUnresolved)] == [3]
+
+
+# --- sessions without an answer for too long ------------------------------------------------
+
+
+async def hang() -> Verdict:
+    await asyncio.Event().wait()  # until the reaper's reconcile_timeout
+    raise AssertionError("unreachable")
+
+
+async def test_with_a_hanging_provider_the_first_alarm_comes_close_to_the_threshold(
+    env: Env,
+) -> None:
+    # One pass over 12 hanging checks takes 2 minutes, so no session gets a second check, and no
+    # new pass starts, before the alarm is due.
+    names = [f"s{n}" for n in range(12)]
+    env.answers = dict.fromkeys(names, hang)
+    await env.dead_worker(*names)
+    started = env.clock.monotonic()
+    async with env.reaper(jitter=0):
+        await env.clock.advance(69)  # the first unknown answer comes at 10 s
+        assert env.of(SessionUnresolved) == []
+        await env.clock.advance(11)
+        first = env.of(SessionUnresolved)[0]
+        assert (first.session_id, first.count, first.limit) == ("s0", 1, "age")
+        assert 70 <= first.at - started <= 80
+        # Then one per session, and none again on later passes.
+        await env.clock.advance(1000)
+    assert sorted(event.session_id for event in env.of(SessionUnresolved)) == sorted(names)
+    assert {event.limit for event in env.of(SessionUnresolved)} == {"age"}
+
+
+async def test_a_provider_that_refuses_at_once_reaches_the_count_first(env: Env) -> None:
+    await env.dead_worker("call-1")
+    env.answers["call-1"] = "unknown"
+    started = env.clock.monotonic()
+    async with env.reaper(jitter=0):
+        await env.clock.advance(300)
+    [event] = env.of(SessionUnresolved)
+    assert (event.at - started, event.count, event.limit) == (20, 5, "count")
+
+
+async def test_the_age_alarm_can_be_turned_off(env: Env) -> None:
+    await env.dead_worker("call-1")
+    env.answers["call-1"] = "unknown"
+    async with env.reaper(jitter=0, unresolved_after=None, max_unknown=50):
+        await env.clock.advance(200)
+        assert env.of(SessionUnresolved) == []
+        await env.clock.advance(100)
+    assert [event.limit for event in env.of(SessionUnresolved)] == ["count"]
+
+
+@pytest.mark.parametrize("answer", ["dead", "alive"])
+async def test_a_late_answer_clears_the_record_and_no_alarm_comes(
+    env: Env, answer: Verdict
+) -> None:
+    await env.dead_worker("call-1")
+    env.answers["call-1"] = hang
+    async with env.reaper(jitter=0):
+        await env.clock.advance(50)  # unanswered since 10 s
+        assert len(env.asked) >= 3
+        env.answers["call-1"] = answer
+        await env.clock.advance(300)
+    assert env.of(SessionUnresolved) == []
+
+
+async def test_a_definite_answer_starts_the_age_again_and_allows_a_new_alarm(env: Env) -> None:
+    await env.dead_worker("call-1")
+    env.answers["call-1"] = "unknown"
+    async with env.reaper(jitter=0, max_unknown=1000):
+        await env.clock.advance(62)
+        assert len(env.of(SessionUnresolved)) == 1
+        env.answers["call-1"] = "alive"
+        await env.clock.advance(10)
+        env.answers["call-1"] = "unknown"
+        asked = len(env.asked)
+        await env.clock.advance(60)
+        assert len(env.asked) > asked
+        assert len(env.of(SessionUnresolved)) == 1  # the new streak is younger than 60 s
+        await env.clock.advance(30)
+    assert [event.limit for event in env.of(SessionUnresolved)] == ["age", "age"]
+
+
+async def test_no_alarm_for_a_session_another_reaper_resolved(env: Env) -> None:
+    await env.dead_worker("call-1")
+    env.answers["call-1"] = "unknown"
+    first, second = env.reaper(name="r1"), env.reaper(name="r2")
+    await env.run(first)
+    env.answers["call-1"] = "dead"
+    assert (await env.run(second)).reaped == ("call-1",)
+    await env.clock.advance(60)
+    await env.run(first)
+    assert env.of(SessionUnresolved) == []
+
+
+async def test_a_pass_longer_than_the_reaper_s_memory_keeps_its_counts(env: Env) -> None:
+    # 20 hanging checks take 200 s; a session is forgotten after 160 s without news.
+    names = [f"s{n}" for n in range(20)]
+    env.answers = dict.fromkeys(names, hang)
+    await env.dead_worker(*names)
+    async with env.reaper(jitter=0, unresolved_after=None, max_unknown=2):
+        await env.clock.advance(1000)
+    events = env.of(SessionUnresolved)
+    assert sorted(event.session_id for event in events) == sorted(names)
+    assert {event.count for event in events} == {2}
+
+
+async def test_slow_alarm_handling_in_its_own_task_does_not_hold_up_the_reaper(env: Env) -> None:
+    paging: list[asyncio.Task[None]] = []
+
+    def listener(event: Event) -> None:
+        if isinstance(event, SessionUnresolved):
+            paging.append(asyncio.create_task(env.clock.sleep(10_000)))
+
+    await env.dead_worker("stuck", "ends-later")
+    env.answers.update({"stuck": "unknown", "ends-later": "unknown"})
+    reaper = Reaper(
+        env.store, reconcile=env.reconcile, on_dead=env.on_dead, jitter=0, listener=listener
+    )
+    async with reaper:
+        await env.clock.advance(25)
+        assert len(paging) == 2
+        env.answers["ends-later"] = "dead"
+        await env.clock.advance(5)
+        assert [session.session_id for session in env.cleaned] == ["ends-later"]
+    for task in paging:
+        assert not task.done()
+        task.cancel()
+
+
+async def test_a_store_error_while_looking_for_overdue_sessions_does_not_stop_the_pass(
+    env: Env, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    names = [f"s{n}" for n in range(12)]
+    env.answers = dict.fromkeys(names, hang)
+    await env.dead_worker(*names)
+    listing, calls = env.store.list_expired, 0
+
+    async def flaky(*, limit: int = 100) -> list[SessionRecord]:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise ConnectionError("store unreachable")
+        return await listing(limit=limit)
+
+    monkeypatch.setattr(env.store, "list_expired", flaky)
+    summary = await env.run(env.reaper())
+    assert summary.unknown == tuple(names)
+    assert "could not look for unresolved sessions" in caplog.text
+    assert env.of(SessionUnresolved)[0].session_id == "s0"  # raised at the next look
 
 
 # --- several sessions and reapers -----------------------------------------------------------
@@ -407,6 +558,37 @@ async def test_two_reapers_never_clean_up_the_same_session(env: Env) -> None:
     assert sorted(session.session_id for session in env.cleaned) == ["a", "b", "c"]
 
 
+async def test_a_slow_pass_claims_each_session_only_when_its_turn_comes(env: Env) -> None:
+    # A provider that hangs makes one pass over 12 sessions last 2 minutes, twice the claim's
+    # 60 s. Claimed up front, the last ones would expire and be handled twice.
+    names = [f"s{n}" for n in range(12)]
+    recovers_at = env.clock.monotonic() + 15 + 75
+    checking: set[str] = set()
+
+    def answer(name: str) -> Callable[[], Awaitable[Verdict]]:
+        async def check() -> Verdict:
+            assert name not in checking, "two reapers are checking the same session"
+            checking.add(name)
+            try:
+                if env.clock.monotonic() < recovers_at:
+                    await asyncio.Event().wait()  # hangs until reconcile_timeout
+                return "dead"
+            finally:
+                checking.remove(name)
+
+        return check
+
+    env.answers = {name: answer(name) for name in names}
+    env.cleanup_time = 29  # just under on_dead_timeout, so a claim is held as long as possible
+    await env.dead_worker(*names)
+    async with env.reaper(name="r1", jitter=0), env.reaper(name="r2", jitter=0):
+        await env.clock.advance(1)
+        assert len(await env.store.list_expired()) == 10  # one claimed by each reaper
+        await env.clock.advance(600)
+    assert sorted(session.session_id for session in env.cleaned) == sorted(names)
+    assert not [event for event in env.events if isinstance(event, ReapFailed)]
+
+
 async def test_cancelling_a_pass_leaves_its_claims_to_expire(env: Env) -> None:
     await env.dead_worker("call-1")
     env.cleanup_time = 5
@@ -432,6 +614,8 @@ async def test_cancelling_a_pass_leaves_its_claims_to_expire(env: Env) -> None:
         ({"on_dead_timeout": -1}, "on_dead_timeout must be a positive"),
         ({"reconcile_timeout": float("nan")}, "reconcile_timeout must be a positive"),
         ({"extend_ttl": 0}, "extend_ttl must be a positive"),
+        ({"unresolved_after": 0}, "unresolved_after must be a positive"),
+        ({"unresolved_after": float("inf")}, "unresolved_after must be a positive"),
         ({"tie_window": -0.1}, "tie_window must be"),
         ({"jitter": -0.1}, "jitter must be at least 0"),
         ({"jitter": 1.0}, "less than 1"),
@@ -452,7 +636,7 @@ def test_the_defaults(env: Env) -> None:
     assert (reaper.interval, reaper.claim_ttl, reaper.on_dead_timeout) == (5.0, 60.0, 30.0)
     assert (reaper.reconcile_timeout, reaper.extend_ttl, reaper.max_unknown) == (10.0, 15.0, 5)
     assert (reaper.concurrency, reaper.limit, reaper.tie_window) == (1, 100, 0.5)
-    assert reaper.jitter == 0.1
+    assert (reaper.jitter, reaper.unresolved_after) == (0.1, 60.0)
     assert reaper.name == "reaper"
     assert reaper.clock is env.clock  # taken from the store
     assert repr(reaper) == f"Reaper(name='reaper', store={env.store!r}, interval=5)"

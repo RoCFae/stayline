@@ -108,6 +108,9 @@ same `CircuitBreaker` instance so they share its view of the dependency's health
 
 Every transition (closed → open, open → half-open, half-open → closed, half-open → open) is
 reported as a `BreakerStateChanged` event through the policy's listener. The open → half-open
-event is reported when the first call after `open_for` arrives.
+event is reported when the first call after `open_for` arrives. To count or alert on outages, use
+closed → open only: a long outage goes through half-open many times. The
+[simulator](simulator.md#s10-a-vendor-that-keeps-failing-and-coming-back) shows the difference, and
+what the trial calls cost.
 
 A breaker is meant to be used from one event loop, not from several threads.
