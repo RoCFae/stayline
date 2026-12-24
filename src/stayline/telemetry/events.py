@@ -7,6 +7,8 @@ carries the name of the policy that emitted it, the attempt number and the clock
 from dataclasses import dataclass
 from typing import Literal, TypeAlias
 
+from stayline.telemetry.reports import DropReport
+
 __all__ = [
     "AttemptFailed",
     "AttemptStarted",
@@ -22,10 +24,14 @@ __all__ = [
     "LeaseRenewFailed",
     "LeaseRenewed",
     "LeaseTakenOver",
+    "LegRecovered",
+    "LegRecovering",
+    "LegRecoveryFailed",
     "LegStale",
     "LockLost",
     "LockRenewed",
     "OperationExecuted",
+    "ReapFailed",
     "ResultNotStored",
     "ResultReplayed",
     "RetriesExhausted",
@@ -34,7 +40,10 @@ __all__ = [
     "SessionEndReason",
     "SessionEnded",
     "SessionEvent",
+    "SessionOrphaned",
+    "SessionReaped",
     "SessionStarted",
+    "SessionUnresolved",
     "TargetFailed",
     "TargetSkipped",
     "TargetSucceeded",
@@ -325,12 +334,13 @@ class ResultNotStored(Event):
 class SessionEvent(Event):
     """Base class for session supervision events.
 
-    ``policy_name`` is the supervisor's ``name`` and ``attempt`` is 0, as for every supervision
-    event.
+    ``policy_name`` is the name of the supervisor or reaper that emitted it, and ``attempt`` is
+    0 unless an event says otherwise.
 
     Attributes:
         session_id: The supervised session.
-        owner: The worker supervising it (the supervisor's ``owner``).
+        owner: The worker supervising it (the supervisor's ``owner``). In a reaper's events, the
+            owner named in the session's lease record, which is usually a dead worker.
     """
 
     session_id: str
@@ -413,3 +423,103 @@ class LeaseTakenOver(SessionEvent):
     """
 
     previous_owner: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LegRecovering(SessionEvent):
+    """A recoverable leg went stale; its recovery function is running while the session goes on.
+
+    ``attempt`` is this leg's recovery number in the session, from 1.
+
+    Attributes:
+        leg: The leg being recovered.
+        report: The session as observed when the leg went stale.
+    """
+
+    leg: str
+    report: DropReport
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LegRecovered(SessionEvent):
+    """A leg's recovery function finished; the leg is watched again with a fresh countdown.
+
+    ``attempt`` is this leg's recovery number in the session, from 1.
+
+    Attributes:
+        leg: The recovered leg.
+        duration: Seconds the recovery took.
+    """
+
+    leg: str
+    duration: float
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LegRecoveryFailed(SessionEvent):
+    """A leg's recovery function raised; the session is ending with ``SessionStale``.
+
+    ``attempt`` is this leg's recovery number in the session, from 1.
+
+    Attributes:
+        leg: The leg that could not be recovered.
+        error: The error the recovery function raised.
+    """
+
+    leg: str
+    error: BaseException
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SessionReaped(SessionEvent):
+    """A reaper found a dead worker's session ended, cleaned it up and removed its lease.
+
+    Attributes:
+        first_silent_leg: The leg that went quiet first by the lease record's evidence, or
+            ``None`` if that cannot be told.
+    """
+
+    first_silent_leg: str | None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ReapFailed(SessionEvent):
+    """A reaper could not finish with a dead worker's session; another pass will retry it.
+
+    The usual cause is ``on_dead`` raising or running past its timeout. The reaper's claim is
+    left to expire, so the session is offered again after ``claim_ttl`` and ``on_dead`` may run
+    a second time.
+
+    Attributes:
+        error: What went wrong.
+    """
+
+    error: BaseException
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SessionOrphaned(SessionEvent):
+    """A session is still alive by its source of truth, but its lease expired: nobody supervises it.
+
+    An operational alarm. The reaper extends the lease so it does not check the session again
+    at once, and calls ``on_orphaned``; only that, or a person, resolves it.
+
+    Attributes:
+        count: How many times this reaper has found this session orphaned.
+    """
+
+    count: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SessionUnresolved(SessionEvent):
+    """A reaper could not tell whether a dead worker's session is still alive, many times in a row.
+
+    Emitted once, when ``reconcile`` has answered ``"unknown"`` (or failed) ``max_unknown`` times
+    in a row. The reaper keeps checking; a definite answer starts the count again.
+
+    Attributes:
+        count: The number of ``"unknown"`` answers in a row.
+    """
+
+    count: int

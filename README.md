@@ -10,9 +10,10 @@ workers in long-lived sessions. Everything time-dependent runs on an injectable 
 behavior is deterministic in tests.
 
 > **Status: pre-alpha.** Timeouts, deadlines, retry, circuit breakers, bulkheads, fallback
-> chains, the policy pipeline, idempotency and session supervision (watchdog and leases, with
-> memory and Redis stores) are available. A reaper, a reconnect policy, drop attribution and a
-> fault-injecting simulator are planned. The API may change before the first release.
+> chains, the policy pipeline, idempotency and session supervision (watchdog, leases with
+> memory and Redis stores, reaper, per-leg recovery, reconnect policy and drop attribution) are
+> available. A fault-injecting simulator is planned. The API may change before the first
+> release.
 
 ## Highlights
 
@@ -33,9 +34,10 @@ behavior is deterministic in tests.
   what that guarantees: effectively-once effects, not exactly-once, and the cases where an
   effect can still repeat.
 - **Dead streams and dead workers noticed.** A watchdog notices a leg of a streaming session
-  that goes quiet without a close frame, and cancels the session with a report of each leg's
-  latest activity. Leases show which worker owns each session, so a dead worker's sessions can
-  be found and cleaned up.
+  that goes quiet without a close frame. The leg can be reconnected while the session goes on,
+  or the session ends with a report of what was observed, such as which leg went quiet first.
+  Leases show which worker owns each session, and a reaper checks a dead worker's sessions
+  against your source of truth before cleaning them up.
 - **Deterministic tests.** `FakeClock` turns a minute of timeouts and backoff into milliseconds
   of test time, with no real sleeping.
 - **Telemetry as data.** Every attempt, retry decision, fired timeout, breaker state change and

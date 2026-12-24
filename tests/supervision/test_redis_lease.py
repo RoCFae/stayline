@@ -6,6 +6,8 @@ real time against a real server, so the timings are short and the margins genero
 
 import asyncio
 import contextlib
+import dataclasses
+import random
 import uuid
 from collections.abc import AsyncIterator, Mapping
 
@@ -13,9 +15,17 @@ import pytest
 from redis.asyncio import Redis
 
 from stayline.core import LeaseHeld
-from stayline.supervision import AcquireResult, LeaseStore, SessionRecord, SessionSupervisor
+from stayline.supervision import (
+    AcquireResult,
+    DeadSession,
+    LeaseStore,
+    Reaper,
+    SessionRecord,
+    SessionSupervisor,
+    Verdict,
+)
 from stayline.supervision.redis_lease import DEFAULT_LEASE_PREFIX, RedisLeaseStore
-from stayline.telemetry import Event, LeaseTakenOver
+from stayline.telemetry import Event, LeaseTakenOver, SessionReaped
 from tests.idempotency.support import REDIS_URL, redis_client
 from tests.supervision.support import redis_lease_store
 
@@ -73,9 +83,28 @@ async def test_activity_and_metadata_round_trip(store: RedisLeaseStore) -> None:
     last_seen: Mapping[str, float | None] = {"caller": 1_767_225_600.125, "model": None}
     await store.acquire("call-1", token="t1", owner="worker-ü:42", ttl=5, metadata=metadata)
     await store.renew("call-1", token="t1", ttl=5, last_seen=last_seen)
-    assert await store.get("call-1") == SessionRecord(
+    found = await store.get("call-1")
+    assert found is not None
+    assert dataclasses.replace(found, started_at=0, renewed_at=0, lease_ttl=0) == SessionRecord(
         session_id="call-1", owner="worker-ü:42", last_seen=last_seen, metadata=metadata
     )
+
+
+async def test_times_come_from_the_server_in_milliseconds(store: RedisLeaseStore) -> None:
+    await store.acquire("call-1", token="t1", owner="w1", ttl=1.5)
+    seconds, microseconds = await store.client.time()
+    found = await store.get("call-1")
+    assert found is not None
+    assert found.started_at == pytest.approx(seconds + microseconds / 1e6, abs=1.0)
+    assert found.started_at * 1000 == int(found.started_at * 1000)  # whole milliseconds
+    assert found.lease_ttl == 1.5
+    fields = await store.client.hgetall(store.prefix + "s:call-1")
+    assert fields[b"ttl"] == b"1500"
+
+
+async def test_a_record_written_without_times_reads_them_as_zero(store: RedisLeaseStore) -> None:
+    await store.client.hset(store.prefix + "s:old", mapping={"token": "t1", "owner": "w1"})
+    assert await store.get("old") == SessionRecord(session_id="old", owner="w1")
 
 
 async def test_a_client_that_decodes_responses_works_too(store: RedisLeaseStore) -> None:
@@ -84,7 +113,10 @@ async def test_a_client_that_decodes_responses_works_too(store: RedisLeaseStore)
         other = RedisLeaseStore(decoding, prefix=store.prefix)
         assert (await other.acquire("call-1", token="t1", owner="w1", ttl=0.2)).acquired
         held = await other.acquire("call-1", token="t2", owner="w2", ttl=0.2)
-        assert held.existing == SessionRecord(session_id="call-1", owner="w1")
+        assert held.existing == await store.get("call-1")
+        assert held.existing is not None
+        assert held.existing.owner == "w1"
+        assert held.existing.lease_ttl == 0.2
         await asyncio.sleep(0.4)
         claimed = await other.claim_expired("call-1", token="r1", claim_ttl=5)
         assert claimed is not None
@@ -175,6 +207,12 @@ class KillableLeaseStore:
     async def extend(self, session_id: str, *, token: str, ttl: float) -> bool:
         return await self.inner.extend(session_id, token=token, ttl=ttl)
 
+    async def unclaim(self, session_id: str, *, token: str) -> bool:
+        return await self.inner.unclaim(session_id, token=token)
+
+    async def now(self) -> float:
+        return await self.inner.now()
+
 
 async def kill_a_worker_mid_session(store: RedisLeaseStore) -> None:
     """Run a supervised session on worker w1, then kill w1 without releasing its lease."""
@@ -244,3 +282,55 @@ async def test_a_caller_reconnecting_after_the_lease_expired_takes_the_session_o
     taken = [event for event in events if isinstance(event, LeaseTakenOver)]
     assert [event.previous_owner for event in taken] == ["w1"]
     assert await store.get("call-1") is None  # released at the end
+
+
+async def test_looping_reapers_free_a_killed_worker_s_slot_exactly_once(
+    store: RedisLeaseStore,
+) -> None:
+    slots = {"call-1"}  # the call holds one of the service's capacity slots
+    cleaned: list[DeadSession] = []
+    reaped = asyncio.Event()
+    events: list[Event] = []
+
+    async def reconcile(record: SessionRecord) -> Verdict:
+        return "dead"  # the provider says the call is over
+
+    async def on_dead(session: DeadSession) -> None:
+        cleaned.append(session)
+        slots.discard(session.session_id)
+        reaped.set()
+
+    await kill_a_worker_mid_session(store)  # lease_ttl 0.6, renewed every 0.2
+    killed_at = asyncio.get_running_loop().time()
+    async with other_workers(store, 2) as stores:
+        reapers = [
+            Reaper(
+                reaper_store,
+                reconcile=reconcile,
+                on_dead=on_dead,
+                interval=0.1,
+                claim_ttl=5,
+                reconcile_timeout=1,
+                on_dead_timeout=1,
+                name=f"reaper-{i}",
+                rng=random.Random(i),
+                listener=events.append,
+            )
+            for i, reaper_store in enumerate(stores)
+        ]
+        async with reapers[0], reapers[1]:
+            await asyncio.wait_for(reaped.wait(), timeout=5)
+            took = asyncio.get_running_loop().time() - killed_at
+            await asyncio.sleep(0.4)  # more passes by both reapers find nothing to do
+
+    assert slots == set()
+    assert await store.get("call-1") is None
+    # Detected within lease_ttl plus about one interval, with room for a slow CI runner.
+    assert took < 2.0
+    [session] = cleaned  # one reaper cleaned up; the other never got the claim
+    assert (session.owner, session.metadata) == ("w1", {"vendor": "conn-7"})
+    assert session.last_seen["caller"] is not None
+    assert session.evidence_age is not None
+    assert 0.4 <= session.evidence_age < 3.0  # the last renewal, timed on the Redis server
+    [event] = [event for event in events if isinstance(event, SessionReaped)]
+    assert (event.session_id, event.owner) == ("call-1", "w1")

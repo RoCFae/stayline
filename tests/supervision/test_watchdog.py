@@ -6,7 +6,7 @@ import math
 import pytest
 
 from stayline.core import FakeClock
-from stayline.supervision import DropReport, Watchdog
+from stayline.supervision import CloseInfo, DropReport, Watchdog
 
 WALL = 1_767_225_600.0  # FakeClock's default wall time at monotonic 0
 
@@ -108,6 +108,12 @@ async def test_last_seen_and_report_use_wall_clock_times() -> None:
         stale_leg="model",
         last_seen={"caller": None, "model": WALL + 1.25},
         detected_at=WALL + 1.25,
+        first_silent_leg="caller",
+        evidence=(
+            "caller: no activity since the session started 1.25 s before detection",
+            "model: last activity 0 s before detection",
+            "caller never showed activity; model did",
+        ),
     )
 
 
@@ -141,6 +147,98 @@ async def test_beats_after_closing_are_ignored() -> None:
     assert watchdog.last_seen() == {"caller": None}
 
 
+# --- close frames ---------------------------------------------------------------------------
+
+
+async def test_close_frames_are_evidence_not_activity() -> None:
+    clock, watchdog, stale = watch({"caller": 2.0, "model": 5.0})
+    watchdog.beat("caller")
+    watchdog.beat("model")
+    await clock.advance(0.5)
+    watchdog.record_close("caller", code=1000, reason="bye")
+    await clock.advance(0.5)
+    watchdog.record_close("caller", code=1006)  # only the first close is kept
+    await clock.advance(1.0)  # the close did not reset the caller's countdown
+    report = await stale
+    assert report.stale_leg == "caller"
+    assert report.close_codes == {"caller": CloseInfo(code=1000, reason="bye", at=WALL + 0.5)}
+    assert "caller: closed with code 1000 ('bye') 1.5 s before detection" in report.evidence
+
+
+async def test_closes_for_unknown_legs_and_after_closing() -> None:
+    watchdog = Watchdog("call-1", {"caller": 2.0}, clock=FakeClock())
+    with pytest.raises(ValueError, match="'modle'"):
+        watchdog.record_close("modle", code=1000)
+    watchdog.close()
+    watchdog.record_close("caller", code=1000)  # a late close racing with the exit
+    watchdog.record_close("modle", code=1000)
+    assert watchdog.report("caller").close_codes == {}
+
+
+async def test_the_tie_window_decides_whether_legs_can_be_ordered() -> None:
+    for tie_window, expected in ((0.5, None), (0.1, "model")):
+        clock = FakeClock()
+        watchdog = Watchdog(
+            "call-1", {"caller": 9.0, "model": 9.0}, tie_window=tie_window, clock=clock
+        )
+        watchdog.beat("model")
+        await clock.advance(0.3)
+        watchdog.beat("caller")
+        assert watchdog.report("model").first_silent_leg == expected
+
+
+# --- suspending and resuming a leg ------------------------------------------------------------
+
+
+async def test_a_suspended_leg_never_goes_stale() -> None:
+    clock, watchdog, stale = watch({"caller": 10.0, "model": 2.0})
+    watchdog.suspend("model")
+    await clock.advance(9.999)
+    assert not stale.done()
+    assert watchdog.stale_leg() is None
+    await clock.advance(0.001)
+    assert stale.result().stale_leg == "caller"
+
+
+async def test_resuming_restarts_the_countdown_and_wakes_the_wait() -> None:
+    clock, watchdog, stale = watch({"caller": 60.0, "model": 2.0})
+    watchdog.suspend("model")
+    await clock.advance(10.0)  # the wait now sleeps towards the caller's limit at 60
+    watchdog.resume("model")
+    await clock.advance(1.999)
+    assert not stale.done()
+    await clock.advance(0.001)  # 2 s after the resume, not at 60
+    assert stale.result().stale_leg == "model"
+
+
+async def test_with_every_leg_suspended_the_wait_sleeps_until_one_resumes() -> None:
+    clock, watchdog, stale = watch({"model": 2.0})
+    watchdog.suspend("model")
+    await clock.advance(100.0)
+    assert not stale.done()
+    assert clock.pending_sleepers == 0  # nothing to sleep towards
+    watchdog.resume("model")
+    await clock.advance(2.0)
+    assert stale.result().stale_leg == "model"
+
+
+async def test_resuming_forgets_the_old_connection_s_close_frame() -> None:
+    clock = FakeClock()
+    watchdog = Watchdog("call-1", {"model": 2.0}, clock=clock)
+    watchdog.record_close("model", code=1006)
+    watchdog.suspend("model")
+    watchdog.resume("model")
+    assert watchdog.report("model").close_codes == {}
+
+
+def test_suspend_and_resume_need_a_known_leg() -> None:
+    watchdog = Watchdog("call-1", {"model": 2.0}, clock=FakeClock())
+    with pytest.raises(ValueError, match="'modle'"):
+        watchdog.suspend("modle")
+    with pytest.raises(ValueError, match="'modle'"):
+        watchdog.resume("modle")
+
+
 # --- construction ---------------------------------------------------------------------------
 
 
@@ -159,3 +257,9 @@ async def test_beats_after_closing_are_ignored() -> None:
 def test_rejects_bad_settings(legs: dict[str, float], grace: float, message: str) -> None:
     with pytest.raises(ValueError, match=message):
         Watchdog("call-1", legs, startup_grace=grace, clock=FakeClock())
+
+
+@pytest.mark.parametrize("tie_window", [-0.1, math.inf, math.nan])
+def test_rejects_a_bad_tie_window(tie_window: float) -> None:
+    with pytest.raises(ValueError, match="tie_window"):
+        Watchdog("call-1", {"caller": 2.0}, tie_window=tie_window, clock=FakeClock())

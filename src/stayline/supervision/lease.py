@@ -15,12 +15,17 @@ State                   Owner token may                   Claim token may
 ======================  ================================  ==============================
 live                    ``renew``, ``release``            (no claim exists)
 expired, unclaimed      ``release``                       (nobody holds a claim)
-expired, claimed        nothing                           ``extend``, ``release``
+expired, claimed        nothing                           ``extend``, ``unclaim``,
+                                                          ``release``
 ======================  ================================  ==============================
 
 A claim expires after its own ``claim_ttl``, so a reaper that crashes mid-cleanup does not
 block the session forever: the lease is expired and unclaimed again, and another reaper can
-claim it.
+claim it. A reaper that cannot decide yet hands the lease back at once with ``unclaim``.
+
+The times in a :class:`SessionRecord` (``started_at``, ``renewed_at``) are read from the
+store's clock, as is :meth:`LeaseStore.now`. Compare them only with each other and with
+``now()``, never with a worker's clock: on another machine, that clock may be off.
 """
 
 from collections.abc import Mapping
@@ -38,15 +43,25 @@ class SessionRecord:
         session_id: The session.
         owner: The worker that holds (or held) the lease, for people reading the record.
         last_seen: Each leg's latest activity (wall-clock seconds, ``None`` if none), as of the
-            owner's latest renewal. For a dead owner it is up to one renewal interval old.
+            owner's latest renewal, read from the owner's clock. For a dead owner it is up to
+            one renewal interval old.
         metadata: Free-form strings saved when the lease was acquired, such as the vendor
             connection IDs a reaper needs to close.
+        started_at: When the owner acquired the lease, in seconds on the store's clock.
+        renewed_at: When the owner last renewed the lease (or acquired it, if it never
+            renewed), on the store's clock: the moment ``last_seen`` was saved. A reaper reads
+            how old that evidence is as ``await store.now() - renewed_at``.
+        lease_ttl: The TTL the owner last acquired or renewed the lease with, in seconds. A
+            reaper extending the lease does not change it.
     """
 
     session_id: str
     owner: str
     last_seen: Mapping[str, float | None] = field(default_factory=dict)
     metadata: Mapping[str, str] = field(default_factory=dict)
+    started_at: float = 0.0
+    renewed_at: float = 0.0
+    lease_ttl: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +85,13 @@ class LeaseStore(Protocol):
     Times are in seconds. How expiry is measured is up to the store: the memory store uses its
     clock; a server-backed store uses the server's clock, so worker clocks never decide it.
     """
+
+    async def now(self) -> float:
+        """Return the store's current time, in seconds since the epoch, on the store's clock.
+
+        The clock that sets a record's ``started_at`` and ``renewed_at``.
+        """
+        ...
 
     async def acquire(
         self,
@@ -133,6 +155,18 @@ class LeaseStore(Protocol):
 
         For a session the reaper found alive. The owner and its token are unchanged, so an
         owner that was only slow can renew again.
+
+        Returns:
+            ``False``, changing nothing, if ``token`` does not hold a live claim.
+        """
+        ...
+
+    async def unclaim(self, session_id: str, *, token: str) -> bool:
+        """Drop a claim and leave the lease expired, for the next reaper pass to pick up.
+
+        For a session the reaper could not decide about yet. Without it the lease would stay
+        hidden from :meth:`list_expired` until the claim expired. The lease waits from its
+        expiry again, so it keeps its place at the front of :meth:`list_expired`.
 
         Returns:
             ``False``, changing nothing, if ``token`` does not hold a live claim.

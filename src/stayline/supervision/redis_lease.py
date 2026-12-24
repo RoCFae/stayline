@@ -5,7 +5,8 @@ Needs the optional ``redis`` extra (``pip install "stayline[redis]"``) and Redis
 Layout, under a key prefix (default ``stayline:lease:``):
 
 - ``<prefix>s:<session_id>``: a hash per session with the owner's token, the owner's name, the
-  latest activity snapshot and metadata (both JSON), the lease's expiry and any reaper claim.
+  latest activity snapshot and metadata (both JSON), the lease's expiry and TTL, when it was
+  acquired and last renewed, and any reaper claim. Times are server milliseconds.
 - ``<prefix>expiry``: a sorted set of session IDs, scored by when a reaper may act on each
   one: the lease's expiry while unclaimed, the claim's expiry while claimed. Expired, unclaimed
   leases are therefore one range query away.
@@ -17,7 +18,6 @@ so Redis Cluster is not supported.
 """
 
 import json
-import math
 from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
@@ -59,7 +59,7 @@ if redis.call('EXISTS', KEYS[1]) == 1 then
 end
 local until_ = now + tonumber(ARGV[4])
 redis.call('HSET', KEYS[1], 'token', ARGV[2], 'owner', ARGV[3], 'last_seen', '{}',
-  'metadata', ARGV[5], 'expires', until_)
+  'metadata', ARGV[5], 'expires', until_, 'started', now, 'renewed', now, 'ttl', ARGV[4])
 redis.call('ZADD', KEYS[2], until_, ARGV[1])
 if old then
   return {1, old}
@@ -77,7 +77,8 @@ if redis.call('EXISTS', KEYS[1]) == 0 or now >= expires()
   return 0
 end
 local until_ = now + tonumber(ARGV[3])
-redis.call('HSET', KEYS[1], 'last_seen', ARGV[4], 'expires', until_)
+redis.call('HSET', KEYS[1], 'last_seen', ARGV[4], 'expires', until_, 'renewed', now,
+  'ttl', ARGV[3])
 redis.call('ZADD', KEYS[2], until_, ARGV[1])
 return 1
 """
@@ -142,6 +143,20 @@ return 1
 """
 )
 
+# ARGV: session ID, claim token. The lease waits from its own expiry again.
+_UNCLAIM = (
+    _COMMON
+    + """
+if redis.call('EXISTS', KEYS[1]) == 0 or not claimed()
+    or redis.call('HGET', KEYS[1], 'claim_token') ~= ARGV[2] then
+  return 0
+end
+redis.call('HDEL', KEYS[1], 'claim_token', 'claim_expires')
+redis.call('ZADD', KEYS[2], expires(), ARGV[1])
+return 1
+"""
+)
+
 
 class RedisLeaseStore:
     """Keep session leases in Redis, so reapers on any machine can find dead workers' sessions.
@@ -173,9 +188,15 @@ class RedisLeaseStore:
         self._due = client.register_script(_DUE)
         self._claim = client.register_script(_CLAIM)
         self._extend = client.register_script(_EXTEND)
+        self._unclaim = client.register_script(_UNCLAIM)
 
     def __repr__(self) -> str:
         return f"RedisLeaseStore(prefix={self.prefix!r})"
+
+    async def now(self) -> float:
+        """Return the Redis server's time, the clock that sets a record's times."""
+        seconds, microseconds = await self.client.time()
+        return seconds + microseconds / 1_000_000
 
     async def acquire(
         self,
@@ -238,6 +259,10 @@ class RedisLeaseStore:
         args: list[str | int] = [session_id, token, _ms(ttl)]
         return bool(await self._extend(keys=self._keys(session_id), args=args))
 
+    async def unclaim(self, session_id: str, *, token: str) -> bool:
+        """Drop a claim and leave the lease expired."""
+        return bool(await self._unclaim(keys=self._keys(session_id), args=[session_id, token]))
+
     def _session_key(self, session_id: str) -> str:
         return f"{self.prefix}s:{session_id}"
 
@@ -246,8 +271,12 @@ class RedisLeaseStore:
 
 
 def _ms(seconds: float) -> int:
-    """Convert seconds to whole milliseconds, never rounding down to zero."""
-    return max(1, math.ceil(seconds * 1000))
+    """Convert seconds to the nearest whole millisecond, and never to zero.
+
+    Rounding, not ``ceil``: float noise such as ``3 * 0.2 == 0.6000000000000001`` must not add a
+    millisecond.
+    """
+    return max(1, round(seconds * 1000))
 
 
 def _text(value: object) -> str:
@@ -267,4 +296,12 @@ def _record(session_id: str, raw: object) -> SessionRecord:
         owner=fields["owner"],
         last_seen=json.loads(fields.get("last_seen", "{}")),
         metadata=json.loads(fields.get("metadata", "{}")),
+        started_at=_seconds(fields.get("started")),
+        renewed_at=_seconds(fields.get("renewed")),
+        lease_ttl=_seconds(fields.get("ttl")),
     )
+
+
+def _seconds(milliseconds: str | None) -> float:
+    """Convert a stored millisecond count to seconds; a field missing from the hash is 0."""
+    return int(milliseconds) / 1000 if milliseconds else 0.0

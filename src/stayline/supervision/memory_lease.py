@@ -37,6 +37,10 @@ class MemoryLeaseStore:
         >>> asyncio.run(demo())
         ['worker-1']
 
+    Expiry is measured on the clock's monotonic time. The times in a record (``started_at``,
+    ``renewed_at``) and :meth:`now` use its wall-clock time, so they read as Unix timestamps,
+    like a server-backed store's.
+
     Args:
         clock: Measures lease and claim expiry. Defaults to ``RealClock``; pass a ``FakeClock``
             in tests.
@@ -48,6 +52,10 @@ class MemoryLeaseStore:
 
     def __repr__(self) -> str:
         return f"MemoryLeaseStore(leases={len(self._leases)})"
+
+    async def now(self) -> float:
+        """Return the clock's wall-clock time, the clock that sets a record's times."""
+        return self.clock.now()
 
     async def acquire(
         self,
@@ -63,7 +71,15 @@ class MemoryLeaseStore:
         lease = self._leases.get(session_id)
         if lease is not None and (now < lease.expires_at or self._claimed(lease, now)):
             return AcquireResult(acquired=False, existing=lease.record)
-        record = SessionRecord(session_id=session_id, owner=owner, metadata=dict(metadata or {}))
+        wall = self.clock.now()
+        record = SessionRecord(
+            session_id=session_id,
+            owner=owner,
+            metadata=dict(metadata or {}),
+            started_at=wall,
+            renewed_at=wall,
+            lease_ttl=ttl,
+        )
         self._leases[session_id] = _Lease(record, token, now + ttl)
         return AcquireResult(acquired=True, existing=lease.record if lease else None)
 
@@ -80,7 +96,9 @@ class MemoryLeaseStore:
         lease = self._leases.get(session_id)
         if lease is None or lease.token != token or now >= lease.expires_at:
             return False
-        lease.record = replace(lease.record, last_seen=dict(last_seen))
+        lease.record = replace(
+            lease.record, last_seen=dict(last_seen), renewed_at=self.clock.now(), lease_ttl=ttl
+        )
         lease.expires_at = now + ttl
         return True
 
@@ -123,6 +141,18 @@ class MemoryLeaseStore:
             return False
         lease.claim_token = None
         lease.expires_at = now + ttl
+        return True
+
+    async def unclaim(self, session_id: str, *, token: str) -> bool:
+        """Drop a claim and leave the lease expired."""
+        lease = self._leases.get(session_id)
+        if (
+            lease is None
+            or not self._claimed(lease, self.clock.monotonic())
+            or lease.claim_token != token
+        ):
+            return False
+        lease.claim_token = None
         return True
 
     @staticmethod
